@@ -29,82 +29,72 @@ export function DeviceStatus({
         ? 'pending'
         : 'idle';
 
-  const statusLabel = (() => {
+  const title = (() => {
     switch (phase) {
       case 'connected':
-        return 'Terhubung';
+        return peer ? peer.name : 'Terhubung';
       case 'connecting-p2p':
-        return 'Membentuk jalur P2P…';
+        return 'Menyambungkan P2P…';
       case 'awaiting-approval':
-        return 'Menunggu persetujuan host';
+        return 'Menunggu Izin Host';
       case 'waiting-peer':
-        return 'Menunggu perangkat lain';
+        return 'Menunggu Perangkat';
       default:
-        return 'Belum terhubung';
+        return '4 Jalur P2P';
     }
   })();
 
-  const baseRouteLabel =
-    transportRoute === 'direct-p2p'
-      ? 'P2P Langsung'
-      : transportRoute === 'relay'
-        ? 'Via Relay'
-        : 'DTLS Terenkripsi';
-  const routeLabel =
-    activeLanes > 1 ? `${baseRouteLabel} · ${activeLanes} jalur` : baseRouteLabel;
+  const routeText = (() => {
+    if (phase === 'connected') {
+      const base =
+        transportRoute === 'direct-p2p'
+          ? 'P2P Langsung'
+          : transportRoute === 'relay'
+            ? 'Via Relay'
+            : 'DTLS Aktif';
+      const lanes = activeLanes > 1 ? ` · ${activeLanes} jalur` : '';
+      const id = verificationCode ? ` · ID ${verificationCode}` : '';
+      return `${base}${lanes}${id}`;
+    }
+    if (phase === 'waiting-peer' && sessionCode) {
+      return `Kode ${sessionCode.slice(0, 3)} ${sessionCode.slice(3)} · Terkunci 2 perangkat`;
+    }
+    if (phase === 'awaiting-approval' && verificationCode) {
+      return `Kode verifikasi ${verificationCode}`;
+    }
+    return 'Enkripsi DTLS · Tanpa server file';
+  })();
 
   return (
-    <div className="status-bar" aria-live="polite">
-      <div className="status-primary">
-        <div className="status-icon-wrap" data-state={visualState}>
-          <DeviceKindIcon kind={peer?.kind ?? 'laptop'} size={21} />
+    <section className="obsidian-dock" aria-live="polite" aria-label="Status koneksi perangkat">
+      <div className="dock-primary">
+        <div className="dock-icon" data-state={visualState}>
+          {phase === 'connected' ? (
+            <DeviceKindIcon kind={peer?.kind ?? 'phone'} size={20} />
+          ) : (
+            <ShieldCheckIcon size={20} />
+          )}
         </div>
-        <div>
-          <div className="status-heading">
-            <span className="status-dot" data-state={visualState} aria-hidden="true" />
-            <span>{statusLabel}</span>
-          </div>
-          <div className="status-meta">
-            {peer ? (
-              <span>Perangkat: {peer.name}</span>
-            ) : sessionCode ? (
-              <span>
-                Kode sesi: <strong className="mono">{sessionCode}</strong>
-              </span>
-            ) : (
-              <span>Mulai sesi baru atau gabung dengan kode</span>
-            )}
-
-            {phase === 'connected' && (
-              <>
-                <span
-                  className="meta-chip"
-                  data-tone={transportRoute === 'relay' ? 'relay' : 'p2p'}
-                >
-                  <ShieldCheckIcon size={13} />
-                  {routeLabel}
-                </span>
-                {verificationCode && (
-                  <span className="meta-chip mono" title="Kode verifikasi sesi">
-                    ID {verificationCode}
-                  </span>
-                )}
-              </>
-            )}
-          </div>
+        <div style={{ minWidth: 0 }}>
+          <h2 className="dock-title">{title}</h2>
+          <div className="dock-meta tabular">{routeText}</div>
         </div>
       </div>
 
-      {phase !== 'idle' && (
+      {phase !== 'idle' ? (
         <button
           type="button"
-          className="btn btn-danger-ghost btn-sm"
+          className="btn btn-dock-danger"
           onClick={onEndSession}
         >
           <PowerIcon size={15} />
-          Akhiri Sesi
+          Akhiri
         </button>
+      ) : (
+        <span className="dock-tag" data-tone="idle">
+          DTLS
+        </span>
       )}
-    </div>
+    </section>
   );
 }

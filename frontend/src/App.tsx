@@ -9,8 +9,19 @@ import type {
 } from '../../shared/types';
 import { DeviceStatus } from './components/DeviceStatus';
 import { FilePicker } from './components/FilePicker';
-import { AlertIcon, CloseIcon, FileIcon, ShareLogoIcon } from './components/Icons';
-import { PairingView } from './components/PairingView';
+import {
+  AlertIcon,
+  CloseIcon,
+  DeviceKindIcon,
+  EditIcon,
+  FileIcon,
+  ShareLogoIcon,
+} from './components/Icons';
+import {
+  PairingLeftSheet,
+  PairingRightSlate,
+  usePairingState,
+} from './components/PairingView';
 import { ReceiveModal } from './components/ReceiveModal';
 import { TransferProgress } from './components/TransferProgress';
 import {
@@ -29,7 +40,6 @@ function readInitialJoinParams(): { code: string; token?: string } {
   const token = params.get('token') ?? undefined;
 
   if (code || token) {
-    // Strip one-time token from URL bar / browser history immediately
     window.history.replaceState({}, document.title, window.location.pathname);
   }
   return { code, token };
@@ -40,6 +50,8 @@ export function App() {
   const initialParams = useMemo(() => readInitialJoinParams(), []);
 
   const [deviceName, setDeviceName] = useState(detected.name);
+  const [editingDevice, setEditingDevice] = useState(false);
+
   const [phase, setPhase] = useState<SessionPhase>('idle');
   const [signalOnline, setSignalOnline] = useState(false);
   const [hasEverConnectedSignal, setHasEverConnectedSignal] = useState(false);
@@ -68,7 +80,7 @@ export function App() {
 
   const [errorMessage, setErrorMessage] = useState<string | null>(() =>
     isVercelWithoutBackend()
-      ? 'Frontend aktif di Vercel, tetapi variabel VITE_BACKEND_URL belum diatur. Deploy folder backend (mis. di Render/Railway) lalu set VITE_BACKEND_URL di Project Settings Vercel agar WebSocket signaling aktif.'
+      ? 'Frontend aktif di Vercel, tetapi variabel VITE_BACKEND_URL belum diatur di Project Settings Vercel.'
       : null,
   );
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
@@ -79,7 +91,6 @@ export function App() {
   const autoJoinedRef = useRef(false);
   const prevOfferCountRef = useRef(0);
 
-  // Open receive modal automatically whenever a brand new file offer arrives
   useEffect(() => {
     if (pendingOffers.length > prevOfferCountRef.current) {
       setReceiveModalOpen(true);
@@ -199,7 +210,6 @@ export function App() {
     };
   }, []);
 
-  // Auto-join once signaling socket is online when opened via QR link
   useEffect(() => {
     if (signalOnline && initialParams.code.length === 6 && !autoJoinedRef.current) {
       autoJoinedRef.current = true;
@@ -277,56 +287,100 @@ export function App() {
     transferRef.current?.setAutoAccept(checked);
   }, []);
 
+  const pairing = usePairingState({
+    phase,
+    sessionCode,
+    joinToken,
+    expiresAt,
+    lanUrls,
+    initialJoinCode: initialParams.code,
+    initialJoinToken: initialParams.token,
+    onJoinSession: handleJoinSession,
+  });
+
+  const signalState = signalOnline
+    ? 'online'
+    : !hasEverConnectedSignal && !isVercelWithoutBackend()
+      ? 'connecting'
+      : 'offline';
+
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-phase={phase}>
+      <div className="optical-stage" aria-hidden="true">
+        <div className="optical-halo" />
+        <div className="solar-orb" />
+      </div>
+
       <div className="app-frame">
-        <header className="app-header">
+        <header className="top-bar">
           <div className="brand-lockup">
             <div className="brand-mark" aria-hidden="true">
-              <ShareLogoIcon size={21} />
+              <ShareLogoIcon size={19} />
             </div>
-            <div>
-              <h1 className="brand-title">Private Share</h1>
-              <p className="brand-subtitle">Transfer file P2P sementara antar perangkat</p>
-            </div>
+            <h1 className="brand-title">Private Share</h1>
           </div>
 
-          <div
-            className="signal-pill"
-            data-state={
-              signalOnline ? 'online' : !hasEverConnectedSignal && !isVercelWithoutBackend() ? 'connecting' : 'offline'
-            }
-            title={
-              signalOnline
-                ? 'Server koordinasi sinyal aktif'
-                : !hasEverConnectedSignal && !isVercelWithoutBackend()
-                  ? 'Sedang menyambungkan ke server koordinasi'
-                  : 'Server koordinasi belum tersambung'
-            }
-          >
-            <span className="signal-dot" aria-hidden="true" />
-            <span>
-              {signalOnline
-                ? 'Siap'
-                : !hasEverConnectedSignal && !isVercelWithoutBackend()
-                  ? 'Menghubungkan…'
-                  : 'Offline'}
-            </span>
+          <div className="top-controls">
+            {editingDevice ? (
+              <input
+                type="text"
+                maxLength={48}
+                className="device-inline-input"
+                aria-label="Ubah nama perangkat"
+                value={deviceName}
+                autoFocus
+                onChange={(e) => setDeviceName(e.target.value)}
+                onBlur={() => {
+                  if (!deviceName.trim()) setDeviceName(detected.name);
+                  setEditingDevice(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === 'Escape') {
+                    if (!deviceName.trim()) setDeviceName(detected.name);
+                    setEditingDevice(false);
+                  }
+                }}
+              />
+            ) : (
+              <button
+                type="button"
+                className="glass-pill device-chip"
+                onClick={() => setEditingDevice(true)}
+                title="Klik untuk ubah nama perangkat"
+              >
+                <DeviceKindIcon kind={detected.kind} size={15} />
+                <span className="device-chip-name">{deviceName}</span>
+                <span className="device-edit-icon">
+                  <EditIcon size={13} />
+                </span>
+              </button>
+            )}
+
+            <div className="glass-pill" data-state={signalState}>
+              <span className="signal-dot" aria-hidden="true" />
+              <span>
+                {signalState === 'online'
+                  ? 'Siap'
+                  : signalState === 'connecting'
+                    ? 'Menghubungkan…'
+                    : 'Offline'}
+              </span>
+            </div>
           </div>
         </header>
 
         {!signalOnline && hasExternalBackendUrl() && (
           <div className="banner" data-tone="info" role="status">
             <span className="banner-text">
-              Menghubungkan ke server koordinasi… Jika server Render baru bangun dari mode hemat,
-              proses ini biasanya memakan 30–50 detik lalu otomatis siap.
+              Menghubungkan ke server koordinasi… Jika server baru bangun dari mode hemat, tunggu
+              30–50 detik lalu otomatis siap.
             </span>
           </div>
         )}
 
         {errorMessage && (
           <div className="banner" data-tone="error" role="alert">
-            <AlertIcon size={18} style={{ flexShrink: 0, marginTop: 1 }} />
+            <AlertIcon size={18} style={{ flexShrink: 0 }} />
             <span className="banner-text">{errorMessage}</span>
             <button
               type="button"
@@ -353,8 +407,47 @@ export function App() {
           </div>
         )}
 
-        <main className="main-surface">
-          <div className="surface-section">
+        <main className="split-deck">
+          <div className="deck-left">
+            {phase === 'connected' ? (
+              <div className="glass-card">
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                  <div className="peer-summary-row">
+                    <div className="peer-summary-icon">
+                      <DeviceKindIcon kind={peer?.kind ?? 'phone'} size={22} />
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <h2 className="section-heading">{peer?.name ?? 'Perangkat Lawan'}</h2>
+                      <p className="quiet-copy tabular">
+                        {verificationCode ? `Terverifikasi · ID ${verificationCode}` : 'Jalur P2P siap dipakai'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <label className="toggle-pill">
+                  <span>Terima file otomatis</span>
+                  <input
+                    type="checkbox"
+                    checked={autoAccept}
+                    onChange={(e) => handleToggleAutoAccept(e.target.checked)}
+                  />
+                </label>
+              </div>
+            ) : (
+              <PairingLeftSheet
+                phase={phase}
+                signalOnline={signalOnline}
+                pendingRequest={pendingRequest}
+                guestPendingInfo={guestPendingInfo}
+                pairing={pairing}
+                onCreateSession={handleCreateSession}
+                onApprovePeer={handleApprovePeer}
+                onRejectPeer={handleRejectPeer}
+                onCancelPending={handleEndSession}
+              />
+            )}
+
             <DeviceStatus
               phase={phase}
               peer={peer}
@@ -367,84 +460,47 @@ export function App() {
           </div>
 
           {phase === 'connected' ? (
-            <>
+            <section
+              className="porcelain-slate"
+              data-mobile-first="true"
+              aria-label="Area kirim dan terima file"
+            >
               {pendingOffers.length > 0 && !receiveModalOpen && (
-                <div className="surface-section" style={{ paddingBlock: 14 }}>
-                  <div className="status-bar">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <FileIcon size={18} />
-                      <span>
-                        <strong>{pendingOffers.length} file masuk</strong> menunggu persetujuan Anda
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => setReceiveModalOpen(true)}
-                    >
-                      Tinjau File
-                    </button>
+                <div className="pending-offers-bar">
+                  <div className="pending-offers-label">
+                    <FileIcon size={18} />
+                    <span>
+                      <strong>{pendingOffers.length} file masuk</strong> menunggu persetujuan
+                    </span>
                   </div>
+                  <button
+                    type="button"
+                    className="btn obsidian-btn btn-sm"
+                    onClick={() => setReceiveModalOpen(true)}
+                  >
+                    Tinjau
+                  </button>
                 </div>
               )}
 
-              <div className="surface-section">
-                <FilePicker onFilesSelected={handleFilesSelected} />
-                <label className="fast-toggle">
-                  <input
-                    type="checkbox"
-                    checked={autoAccept}
-                    onChange={(e) => handleToggleAutoAccept(e.target.checked)}
-                  />
-                  <span>Terima file masuk secara otomatis selama sesi ini (tanpa dialog konfirmasi)</span>
-                </label>
-              </div>
+              <FilePicker onFilesSelected={handleFilesSelected} />
 
-              {transfers.length > 0 && (
-                <div className="surface-section">
-                  <TransferProgress
-                    items={transfers}
-                    onCancel={handleCancelTransfer}
-                    onDownload={handleDownloadFile}
-                    onRemove={handleRemoveTransfer}
-                  />
-                </div>
-              )}
-            </>
-          ) : (
-            <div className="surface-section">
-              <PairingView
-                phase={phase}
-                deviceName={deviceName}
-                onDeviceNameChange={setDeviceName}
-                sessionCode={sessionCode}
-                joinToken={joinToken}
-                expiresAt={expiresAt}
-                lanUrls={lanUrls}
-                pendingRequest={pendingRequest}
-                guestPendingInfo={guestPendingInfo}
-                initialJoinCode={initialParams.code}
-                initialJoinToken={initialParams.token}
-                signalOnline={signalOnline}
-                onCreateSession={handleCreateSession}
-                onJoinSession={handleJoinSession}
-                onApprovePeer={handleApprovePeer}
-                onRejectPeer={handleRejectPeer}
-                onCancelPending={handleEndSession}
+              <TransferProgress
+                items={transfers}
+                onCancel={handleCancelTransfer}
+                onDownload={handleDownloadFile}
+                onRemove={handleRemoveTransfer}
               />
-            </div>
+            </section>
+          ) : (
+            <PairingRightSlate
+              phase={phase}
+              sessionCode={sessionCode}
+              hasPendingApproval={Boolean(pendingRequest)}
+              pairing={pairing}
+            />
           )}
         </main>
-
-        <footer className="app-footer">
-          <p>
-            File dikirim langsung antar perangkat melalui WebRTC DataChannel (DTLS terenkripsi)
-            dan tidak pernah disimpan di server.
-          </p>
-          <p>
-            Menutup halaman atau menekan Akhiri Sesi akan langsung menghapus data sesi sementara.
-          </p>
-        </footer>
       </div>
 
       <ReceiveModal

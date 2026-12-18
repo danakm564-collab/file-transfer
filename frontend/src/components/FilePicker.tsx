@@ -14,8 +14,7 @@ export function FilePicker({ disabled = false, onFilesSelected }: FilePickerProp
 
   const emitFiles = (list: FileList | null) => {
     if (!list || list.length === 0) return;
-    const files = Array.from(list);
-    onFilesSelected(files);
+    onFilesSelected(Array.from(list));
     if (inputRef.current) {
       inputRef.current.value = '';
     }
@@ -76,14 +75,12 @@ export function FilePicker({ disabled = false, onFilesSelected }: FilePickerProp
         aria-label="Pilih atau jatuhkan file untuk dikirim"
       />
       <div className="dropzone-icon">
-        <UploadCloudIcon size={26} />
+        <UploadCloudIcon size={25} />
       </div>
       <p className="dropzone-title">
-        {isDragging ? 'Lepaskan file untuk mengirim' : 'Pilih / Drop File'}
+        {isDragging ? 'Lepaskan file sekarang' : 'Pilih atau jatuhkan file'}
       </p>
-      <p className="dropzone-sub">
-        Klik untuk memilih foto, video, atau dokumen — atau seret file langsung ke area ini.
-      </p>
+      <p className="dropzone-sub">Foto, video, atau dokumen · kirim banyak sekaligus</p>
     </label>
   );
 }

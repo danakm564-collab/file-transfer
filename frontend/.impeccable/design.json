@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-18T19:13:00.000Z",
+  "title": "Design System: Private Share",
+  "extensions": {
+    "colorMeta": {
+      "solar": {
+        "role": "primary",
+        "displayName": "Solar Tangerine",
+        "canonical": "#ff6b1a",
+        "tonalRamp": ["#4a1900", "#7d2c02", "#a83c05", "#c94b08", "#ff6b1a", "#ff944d", "#ffc299", "#fff2e8"]
+      },
+      "obsidian": {
+        "role": "secondary",
+        "displayName": "Matte Obsidian",
+        "canonical": "#151413",
+        "tonalRamp": ["#0b0a0a", "#151413", "#292725", "#43403c", "#66605a", "#938c84", "#c8c1b9", "#f7f3ee"]
+      },
+      "ground": {
+        "role": "neutral",
+        "displayName": "Sunlit Sandstone",
+        "canonical": "#f1eae1",
+        "tonalRamp": ["#2d261f", "#53483d", "#7b6e60", "#a69788", "#cfc2b3", "#e4d9cc", "#f1eae1", "#faf6f1"]
+      },
+      "porcelain": {
+        "role": "neutral",
+        "displayName": "Pure Porcelain",
+        "canonical": "#ffffff",
+        "tonalRamp": ["#1f1e1d", "#474543", "#73706c", "#9e9a95", "#c8c4be", "#e5e1dc", "#f5f2ee", "#ffffff"]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Carbon Ink",
+        "canonical": "#161514",
+        "tonalRamp": ["#0a0909", "#161514", "#2e2c29", "#4b4743", "#6e6760", "#968e86", "#cbc4bc", "#f5f1ec"]
+      },
+      "success": {
+        "role": "semantic",
+        "displayName": "Emerald Link",
+        "canonical": "#047857",
+        "tonalRamp": ["#022c22", "#064e3b", "#047857", "#059669", "#10b981", "#34d399", "#a7f3d0", "#e7f6f0"]
+      }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "Primary frosted command sheet headline with light secondary contrast line." },
+      "headline": { "displayName": "Headline", "purpose": "Utility slate and connected device section titles." },
+      "title": { "displayName": "Title", "purpose": "Top brand lockup, obsidian dock heading, dropzone prompt, dialog title." },
+      "body": { "displayName": "Body", "purpose": "Concise operational status copy and controls." },
+      "code": { "displayName": "Code & Metrics", "purpose": "6-character session codes, 4-digit SAS verification, speeds, and file sizes." }
+    },
+    "shadows": [
+      { "name": "glass-plane", "value": "0 24px 60px -12px rgb(38 26 14 / 0.09), 0 2px 8px rgb(38 26 14 / 0.04)", "purpose": "Primary frosted glass card and porcelain utility slate." },
+      { "name": "obsidian-dock", "value": "0 20px 44px -10px rgb(20 18 16 / 0.24)", "purpose": "Anchored matte obsidian connection status dock." },
+      { "name": "action-pill", "value": "0 10px 24px -6px rgb(21 20 19 / 0.28)", "purpose": "Primary obsidian pill actions and dropzone icon badge." }
+    ],
+    "motion": [
+      { "name": "ease-out", "value": "cubic-bezier(0.22, 1, 0.36, 1)", "purpose": "Default exponential ease-out for button, focus, and optical orb state transitions (160ms–600ms)." }
+    ],
+    "breakpoints": [
+      { "name": "mobile", "value": "480px" },
+      { "name": "split-deck", "value": "900px" },
+      { "name": "desktop-max", "value": "1040px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Obsidian Button",
+      "kind": "button",
+      "refersTo": "button-obsidian",
+      "description": "High-contrast capsule primary CTA for starting a session, approving a peer, or saving a file.",
+      "html": "<button class=\"ds-btn-obsidian\">Mulai Sesi Berbagi <svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 12h14\"/><path d=\"m13 6 6 6-6 6\"/></svg></button>",
+      "css": ".ds-btn-obsidian { display: inline-flex; align-items: center; gap: 9px; min-height: 46px; padding: 0 22px; border: 0; border-radius: 999px; background: var(--color-obsidian, #151413); color: var(--color-obsidian-ink, #f7f3ee); font-family: 'Albert Sans', system-ui, sans-serif; font-size: 0.92rem; font-weight: 500; cursor: pointer; box-shadow: 0 10px 24px -6px rgb(21 20 19 / 0.28); transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 120ms ease; } .ds-btn-obsidian:hover { background: var(--color-obsidian-hover, #292725); } .ds-btn-obsidian:active { transform: scale(0.985); } .ds-btn-obsidian:focus-visible { outline: 2px solid var(--color-solar, #ff6b1a); outline-offset: 2px; }"
+    },
+    {
+      "name": "Glass Secondary Button",
+      "kind": "button",
+      "refersTo": "button-glass",
+      "description": "Translucent porcelain capsule button for secondary actions like copying codes or closing panels.",
+      "html": "<button class=\"ds-btn-glass\">Salin Kode</button>",
+      "css": ".ds-btn-glass { display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 15px; border-radius: 999px; background: rgb(255 255 255 / 0.78); color: var(--color-ink, #161514); border: 1px solid rgb(22 21 20 / 0.09); font-family: 'Albert Sans', system-ui, sans-serif; font-size: 0.825rem; font-weight: 500; cursor: pointer; transition: background-color 160ms ease, border-color 160ms ease; } .ds-btn-glass:hover { background: #ffffff; border-color: rgb(22 21 20 / 0.18); } .ds-btn-glass:focus-visible { outline: 2px solid var(--color-solar, #ff6b1a); outline-offset: 2px; }"
+    },
+    {
+      "name": "Join Code Pill Input",
+      "kind": "input",
+      "refersTo": "input-pill",
+      "description": "Frosted capsule input combining a circular icon well, 6-character monospace field, and integrated circular submit trigger.",
+      "html": "<div class=\"ds-join-pill\"><span class=\"ds-join-lead\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71\"/><path d=\"M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71\"/></svg></span><input class=\"ds-join-input\" placeholder=\"Gabung kode 6 karakter\" /><button class=\"ds-join-go\" aria-label=\"Hubungkan\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 12h14\"/><path d=\"m13 6 6 6-6 6\"/></svg></button></div>",
+      "css": ".ds-join-pill { display: flex; align-items: center; gap: 8px; min-height: 54px; padding: 5px 6px 5px 10px; border-radius: 999px; background: rgb(255 255 255 / 0.82); border: 1px solid rgb(255 255 255 / 0.94); box-shadow: 0 6px 18px rgb(38 26 14 / 0.04); } .ds-join-pill:focus-within { background: #ffffff; border-color: var(--color-solar, #ff6b1a); } .ds-join-lead { width: 38px; height: 38px; border-radius: 50%; background: var(--color-sand-soft, #f5efe8); color: var(--color-ink-muted, #5a544e); display: grid; place-items: center; } .ds-join-input { flex: 1; border: 0; background: transparent; color: var(--color-ink, #161514); font-family: 'JetBrains Mono', monospace; font-size: 0.92rem; letter-spacing: 0.1em; outline: none; } .ds-join-go { width: 42px; height: 42px; border-radius: 50%; border: 0; background: var(--color-obsidian, #151413); color: #f7f3ee; display: grid; place-items: center; cursor: pointer; transition: background-color 160ms ease; } .ds-join-go:hover { background: var(--color-solar, #ff6b1a); }"
+    },
+    {
+      "name": "Status Glass Pill",
+      "kind": "chip",
+      "description": "Frosted status indicator in the minimal top bar for live signaling readiness.",
+      "html": "<span class=\"ds-status-pill\"><span class=\"ds-status-dot\"></span>Siap</span>",
+      "css": ".ds-status-pill { display: inline-flex; align-items: center; gap: 7px; min-height: 36px; padding: 0 13px; border-radius: 999px; background: rgb(255 253 250 / 0.78); border: 1px solid rgb(255 255 255 / 0.84); color: var(--color-ink, #161514); font-family: 'Albert Sans', system-ui, sans-serif; font-size: 0.825rem; font-weight: 500; box-shadow: 0 4px 14px rgb(38 26 14 / 0.05); } .ds-status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--color-success-dot, #10b981); box-shadow: 0 0 0 3px rgb(16 185 129 / 0.2); }"
+    },
+    {
+      "name": "Obsidian Status Dock",
+      "kind": "card",
+      "refersTo": "dock-obsidian",
+      "description": "Anchored dark matte connection summary dock beneath the frosted command card.",
+      "html": "<div class=\"ds-dock\"><div><div class=\"ds-dock-title\">4 Jalur P2P</div><div class=\"ds-dock-meta\">Enkripsi DTLS · Tanpa server file</div></div><span class=\"ds-dock-tag\">DTLS</span></div>",
+      "css": ".ds-dock { background: var(--color-obsidian, #151413); color: var(--color-obsidian-ink, #f7f3ee); border-radius: 24px; padding: 22px 24px; display: flex; align-items: center; justify-content: space-between; gap: 14px; font-family: 'Albert Sans', system-ui, sans-serif; box-shadow: 0 20px 44px -10px rgb(20 18 16 / 0.24); } .ds-dock-title { font-size: 1.125rem; font-weight: 500; letter-spacing: -0.02em; } .ds-dock-meta { margin-top: 3px; font-size: 0.8125rem; color: var(--color-obsidian-muted, #b7afa6); } .ds-dock-tag { font-size: 0.78rem; font-weight: 500; color: #ff944d; }"
+    },
+    {
+      "name": "Solar Transfer Progress",
+      "kind": "custom",
+      "description": "Native HTML progress track with solar-tangerine fill for live chunked WebRTC transfers.",
+      "html": "<progress class=\"ds-progress\" max=\"100\" value=\"72\" aria-label=\"Progres transfer\"></progress>",
+      "css": ".ds-progress { appearance: none; border: 0; overflow: clip; width: 100%; height: 7px; border-radius: 999px; background: rgb(22 21 20 / 0.09); } .ds-progress::-webkit-progress-bar { background: transparent; } .ds-progress::-webkit-progress-value { background: var(--color-solar, #ff6b1a); border-radius: 999px; } .ds-progress::-moz-progress-bar { background: var(--color-solar, #ff6b1a); border-radius: 999px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Sunlit Glass Prism",
+    "overview": "Private Share is a calm, light-mode operating surface built on sunlit sandstone grounds, translucent warm frosted glass, and selective matte obsidian contrast. Rather than falling back on dark-mode radar screens or dense utility tables, the interface separates primary controls from active work surfaces across an asymmetric two-column split-deck that straddles a luminous solar-tangerine orb. Half the orb remains crisp while its overlapping edge refracts gently through frosted glass, signaling live connection state without clutter or explanatory copy.\n\nEvery surface earns its presence through task clarity: actions are single-tap capsules, device status is anchored in a high-contrast obsidian dock, and file codes, speeds, and transfer metrics are rendered in strict tabular monospace.",
+    "keyCharacteristics": [
+      "Sunlit alabaster and warm sandstone ground (#faf6f1 → #f1eae1 → #e4d9cc) with true optical backdrop-filter glass refraction.",
+      "Selective matte obsidian (#151413) reserved for primary pill actions and the anchored connection dock.",
+      "Solar tangerine (#ff6b1a) restricted to active optical refraction, focus rings, transfer progress, and key highlights.",
+      "Self-hosted variable Albert Sans paired with JetBrains Mono strictly for codes and live numeric readouts."
+    ],
+    "rules": [
+      {
+        "name": "The Optical Restraint Rule",
+        "body": "Solar Tangerine never paints large UI card fills; it lives behind frosted glass, inside thin progress tracks, focus rings, and compact status accents so the surface stays tranquil.",
+        "section": "colors"
+      },
+      {
+        "name": "The Obsidian Anchor Rule",
+        "body": "Dark matte ink (#151413) belongs exclusively to primary commitment actions and the status dock; never turn the page ground or secondary utility panels dark.",
+        "section": "colors"
+      },
+      {
+        "name": "The Monospace Discipline Rule",
+        "body": "JetBrains Mono appears only for session codes, verification digits, LAN URLs, and live numeric figures—never as stylistic decoration on ordinary labels.",
+        "section": "typography"
+      }
+    ],
+    "dos": [
+      "Do preserve the two-column spatial coordinates across Idle, Pairing, Approval, and Connected phases so the eye never loses its anchor.",
+      "Do keep QR codes framed on crisp solid white (#ffffff) with clean padding (14px) so mobile cameras scan instantly regardless of ambient refraction.",
+      "Do use native <dialog> and <progress> with tabular numerals (font-variant-numeric: tabular-nums) on all dynamic transfer values."
+    ],
+    "donts": [
+      "Don't place kickers or eyebrow labels above headings—let the heading carry its own hierarchy.",
+      "Don't nest bordered cards inside the porcelain slate or assemble same-size icon+heading+text card grids.",
+      "Don't add explanatory paragraphs or redundant action buttons that crowd the sunlit negative space.",
+      "Don't replace custom stroke-1.75 SVG icons with emojis or unicode glyphs."
+    ]
+  }
+}

@@ -5,8 +5,8 @@
   "start_url": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#0e1217",
-  "theme_color": "#0f766e",
+  "background_color": "#f1eae1",
+  "theme_color": "#151413",
   "lang": "id",
   "icons": [
     {

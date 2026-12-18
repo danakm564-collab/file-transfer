@@ -56,11 +56,10 @@ export function ReceiveModal({
     >
       <div className="dialog-header">
         <h1 id={titleId} className="dialog-title">
-          {offers.length === 1 ? 'Terima File Masuk?' : `Terima ${offers.length} File Masuk?`}
+          {offers.length === 1 ? 'Terima file masuk?' : `Terima ${offers.length} file masuk?`}
         </h1>
-        <p className="dialog-subtitle">
-          <strong>{peerName}</strong> menawarkan file ({formatBytes(totalSize)} total). File
-          dikirim langsung antar perangkat tanpa disimpan di server.
+        <p className="dialog-subtitle tabular">
+          Dari <strong>{peerName}</strong> · {formatBytes(totalSize)}
         </p>
       </div>
 
@@ -85,7 +84,7 @@ export function ReceiveModal({
             <div className="offer-buttons">
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
+                className="btn obsidian-btn btn-sm"
                 autoFocus={index === 0}
                 onClick={() => onAccept(offer.transferId)}
               >
@@ -108,15 +107,15 @@ export function ReceiveModal({
       <div className="dialog-footer">
         <button
           type="button"
-          className="btn btn-secondary btn-sm"
+          className="btn btn-glass btn-sm"
           onClick={() => dialogRef.current?.close()}
         >
-          Tutup Sementara
+          Nanti
         </button>
         {offers.length > 1 && (
           <button
             type="button"
-            className="btn btn-primary btn-sm"
+            className="btn btn-solar btn-sm"
             onClick={onAcceptAll}
           >
             <CheckIcon size={15} />

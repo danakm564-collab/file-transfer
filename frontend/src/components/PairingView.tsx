@@ -6,69 +6,58 @@ import type {
   SessionPhase,
 } from '../../../shared/types';
 import {
+  ArrowRightIcon,
   CheckIcon,
   CloseIcon,
   CopyIcon,
   DeviceKindIcon,
+  LinkIcon,
   QrIcon,
   ShieldCheckIcon,
+  UploadCloudIcon,
 } from './Icons';
 
-interface PairingViewProps {
+export interface PairingStateResult {
+  codeInput: string;
+  setCodeInput: (v: string) => void;
+  qrDataUrl: string;
+  originOptions: string[];
+  selectedOrigin: string;
+  setSelectedOrigin: (v: string) => void;
+  shareUrl: string;
+  copiedType: 'link' | 'code' | null;
+  remainingText: string | null;
+  copyText: (value: string, type: 'link' | 'code') => Promise<void>;
+  handleJoinSubmit: (event: FormEvent) => void;
+}
+
+export function usePairingState(params: {
   phase: SessionPhase;
-  deviceName: string;
-  onDeviceNameChange: (name: string) => void;
   sessionCode: string | null;
   joinToken: string | null;
   expiresAt: number | null;
   lanUrls: string[];
-  pendingRequest: PendingPeerRequest | null;
-  guestPendingInfo: {
-    code: string;
-    verificationCode: string;
-    hostDevice: DeviceInfo;
-  } | null;
   initialJoinCode: string;
   initialJoinToken?: string;
-  signalOnline: boolean;
-  onCreateSession: () => void;
   onJoinSession: (code: string, token?: string) => void;
-  onApprovePeer: (peerId: string) => void;
-  onRejectPeer: (peerId: string) => void;
-  onCancelPending: () => void;
-}
+}): PairingStateResult {
+  const {
+    phase,
+    sessionCode,
+    joinToken,
+    expiresAt,
+    lanUrls,
+    initialJoinCode,
+    initialJoinToken,
+    onJoinSession,
+  } = params;
 
-export function PairingView({
-  phase,
-  deviceName,
-  onDeviceNameChange,
-  sessionCode,
-  joinToken,
-  expiresAt,
-  lanUrls,
-  pendingRequest,
-  guestPendingInfo,
-  initialJoinCode,
-  initialJoinToken,
-  signalOnline,
-  onCreateSession,
-  onJoinSession,
-  onApprovePeer,
-  onRejectPeer,
-  onCancelPending,
-}: PairingViewProps) {
-  const [mode, setMode] = useState<'create' | 'join'>(initialJoinCode ? 'join' : 'create');
   const [codeInput, setCodeInput] = useState(initialJoinCode);
-  const [qrDataUrl, setQrDataUrl] = useState<string>('');
-  const [selectedOrigin, setSelectedOrigin] = useState<string>('');
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [selectedOrigin, setSelectedOrigin] = useState('');
   const [copiedType, setCopiedType] = useState<'link' | 'code' | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
 
-  const deviceInputId = useId();
-  const codeInputId = useId();
-  const originSelectId = useId();
-
-  // Pick best share origin for QR code (prefer Wi-Fi LAN IP when opened on localhost)
   const originOptions = useMemo(() => {
     const current = window.location.origin;
     const isLocalhost =
@@ -93,12 +82,11 @@ export function PairingView({
   const shareUrl = useMemo(() => {
     if (!sessionCode) return '';
     const base = selectedOrigin || window.location.origin;
-    const params = new URLSearchParams({ join: sessionCode });
-    if (joinToken) params.set('token', joinToken);
-    return `${base}/?${params.toString()}`;
+    const qp = new URLSearchParams({ join: sessionCode });
+    if (joinToken) qp.set('token', joinToken);
+    return `${base}/?${qp.toString()}`;
   }, [selectedOrigin, sessionCode, joinToken]);
 
-  // Generate QR code 100% locally in browser — session token never touches any 3rd-party server
   useEffect(() => {
     let active = true;
     if (!shareUrl) {
@@ -107,11 +95,11 @@ export function PairingView({
     }
 
     QRCode.toDataURL(shareUrl, {
-      width: 352,
+      width: 384,
       margin: 1,
       errorCorrectionLevel: 'M',
       color: {
-        dark: '#101820',
+        dark: '#151413',
         light: '#ffffff',
       },
     })
@@ -127,7 +115,6 @@ export function PairingView({
     };
   }, [shareUrl]);
 
-  // Live session expiry countdown while waiting
   useEffect(() => {
     if (!expiresAt || phase !== 'waiting-peer') {
       setRemainingSeconds(null);
@@ -142,13 +129,20 @@ export function PairingView({
     return () => window.clearInterval(timer);
   }, [expiresAt, phase]);
 
+  const remainingText = useMemo(() => {
+    if (remainingSeconds === null) return null;
+    const mins = Math.floor(remainingSeconds / 60);
+    const secs = remainingSeconds % 60;
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }, [remainingSeconds]);
+
   const copyText = async (value: string, type: 'link' | 'code') => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedType(type);
       window.setTimeout(() => setCopiedType(null), 1800);
     } catch {
-      // Clipboard may be unavailable on non-HTTPS LAN origins; select fallback
+      // Clipboard may be unavailable on non-HTTPS LAN origins
     }
   };
 
@@ -160,269 +154,417 @@ export function PairingView({
     onJoinSession(cleaned, tokenToUse);
   };
 
-  // 1) Host is waiting for peer (or approving incoming peer)
-  if (phase === 'waiting-peer' && sessionCode) {
-    const formattedCode = `${sessionCode.slice(0, 3)} ${sessionCode.slice(3)}`;
-    const mins = remainingSeconds !== null ? Math.floor(remainingSeconds / 60) : null;
-    const secs = remainingSeconds !== null ? remainingSeconds % 60 : null;
+  return {
+    codeInput,
+    setCodeInput,
+    qrDataUrl,
+    originOptions,
+    selectedOrigin,
+    setSelectedOrigin,
+    shareUrl,
+    copiedType,
+    remainingText,
+    copyText,
+    handleJoinSubmit,
+  };
+}
 
+interface PairingLeftProps {
+  phase: SessionPhase;
+  signalOnline: boolean;
+  pendingRequest: PendingPeerRequest | null;
+  guestPendingInfo: {
+    code: string;
+    verificationCode: string;
+    hostDevice: DeviceInfo;
+  } | null;
+  pairing: PairingStateResult;
+  onCreateSession: () => void;
+  onApprovePeer: (peerId: string) => void;
+  onRejectPeer: (peerId: string) => void;
+  onCancelPending: () => void;
+}
+
+export function PairingLeftSheet({
+  phase,
+  signalOnline,
+  pendingRequest,
+  guestPendingInfo,
+  pairing,
+  onCreateSession,
+  onApprovePeer,
+  onRejectPeer,
+  onCancelPending,
+}: PairingLeftProps) {
+  const codeInputId = useId();
+  const originSelectId = useId();
+
+  // Host approving incoming device
+  if (phase === 'waiting-peer' && pendingRequest) {
     return (
-      <div className="pairing-stack">
-        {pendingRequest ? (
-          <div className="approval-panel" role="region" aria-label="Persetujuan perangkat masuk">
-            <div className="approval-header">
-              <div className="status-icon-wrap" data-state="pending">
-                <DeviceKindIcon kind={pendingRequest.device.kind} size={22} />
-              </div>
-              <div>
-                <h2 className="approval-title">
-                  {pendingRequest.device.name} ingin terhubung
-                </h2>
-                <p className="approval-sub">
-                  {pendingRequest.usedQrToken
-                    ? 'Bergabung melalui tautan QR sekali pakai'
-                    : 'Bergabung dengan mengetik kode sesi manual'}
-                </p>
-              </div>
+      <div className="glass-card" role="region" aria-label="Persetujuan perangkat masuk">
+        <div className="approval-stack">
+          <div className="approval-peer">
+            <div className="peer-badge-icon">
+              <DeviceKindIcon kind={pendingRequest.device.kind} size={23} />
             </div>
-
-            <div className="sas-box">
-              <span className="sas-label">Pastikan kode verifikasi cocok di kedua layar</span>
-              <span className="sas-code tabular">{pendingRequest.verificationCode}</span>
-            </div>
-
-            <div className="approval-actions">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => onApprovePeer(pendingRequest.peerId)}
-              >
-                <CheckIcon size={17} />
-                Izinkan Terhubung
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger-ghost"
-                onClick={() => onRejectPeer(pendingRequest.peerId)}
-              >
-                <CloseIcon size={17} />
-                Tolak
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="session-code-block">
-            {qrDataUrl && (
-              <div className="qr-frame">
-                <img
-                  src={qrDataUrl}
-                  alt={`Kode QR untuk bergabung ke sesi ${sessionCode}`}
-                  width={176}
-                  height={176}
-                />
-              </div>
-            )}
-
             <div>
-              <div className="session-code-display" aria-label={`Kode sesi ${sessionCode}`}>
-                {formattedCode}
-              </div>
-              <p className="hint-text" style={{ marginTop: 4 }}>
-                Pindai QR dari kamera HP di Wi-Fi yang sama, atau buka halaman ini di HP lalu
-                masukkan kode di atas.
-                {mins !== null && secs !== null && (
-                  <>
-                    {' '}
-                    Berlaku{' '}
-                    <strong className="tabular">
-                      {mins}:{String(secs).padStart(2, '0')}
-                    </strong>
-                    .
-                  </>
-                )}
+              <h2 className="section-heading">{pendingRequest.device.name}</h2>
+              <p className="quiet-copy">
+                {pendingRequest.usedQrToken ? 'Via tautan QR' : 'Via kode manual'} · cocokkan 4 digit
               </p>
             </div>
+          </div>
 
+          <div className="sas-strip">
+            <span className="sas-label">Kode verifikasi</span>
+            <span className="sas-digits tabular">{pendingRequest.verificationCode}</span>
+          </div>
+        </div>
+
+        <div className="approval-actions">
+          <button
+            type="button"
+            className="btn obsidian-btn"
+            onClick={() => onApprovePeer(pendingRequest.peerId)}
+          >
+            <CheckIcon size={17} />
+            Izinkan
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger-ghost"
+            onClick={() => onRejectPeer(pendingRequest.peerId)}
+          >
+            <CloseIcon size={17} />
+            Tolak
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Host waiting for peer
+  if (phase === 'waiting-peer') {
+    return (
+      <div className="glass-card">
+        <div>
+          <h2 className="hero-display">
+            Pindai QR
+            <span className="hero-display-muted">dari perangkat lain</span>
+          </h2>
+          {pairing.remainingText && (
+            <p className="quiet-copy tabular">Sesi berlaku {pairing.remainingText}</p>
+          )}
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {pairing.originOptions.length > 1 && (
+            <div className="lan-select-block">
+              <label htmlFor={originSelectId} className="field-label">
+                Alamat jaringan QR
+              </label>
+              <select
+                id={originSelectId}
+                className="lan-select"
+                value={pairing.selectedOrigin}
+                onChange={(e) => pairing.setSelectedOrigin(e.target.value)}
+              >
+                {pairing.originOptions.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="code-actions">
+            <button
+              type="button"
+              className="btn obsidian-btn btn-sm"
+              onClick={() => pairing.copyText(pairing.shareUrl, 'link')}
+            >
+              {pairing.copiedType === 'link' ? <CheckIcon size={15} /> : <LinkIcon size={15} />}
+              {pairing.copiedType === 'link' ? 'Disalin' : 'Salin Tautan'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-glass btn-sm"
+              onClick={() => onCancelPending()}
+            >
+              Tutup Sesi
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Guest awaiting host approval
+  if (phase === 'awaiting-approval' && guestPendingInfo) {
+    return (
+      <div className="glass-card">
+        <div className="approval-stack">
+          <div>
+            <h2 className="section-heading">{guestPendingInfo.hostDevice.name}</h2>
+            <p className="quiet-copy">Cocokkan kode di bawah lalu pilih Izinkan di layar tujuan</p>
+          </div>
+          <div className="sas-strip">
+            <span className="sas-label">Kode verifikasi</span>
+            <span className="sas-digits tabular">{guestPendingInfo.verificationCode}</span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          className="btn btn-glass btn-full"
+          onClick={onCancelPending}
+        >
+          Batalkan
+        </button>
+      </div>
+    );
+  }
+
+  // Connecting P2P
+  if (phase === 'connecting-p2p') {
+    return (
+      <div className="glass-card">
+        <div>
+          <h2 className="hero-display">
+            Menyambungkan
+            <span className="hero-display-muted">jalur terenkripsi…</span>
+          </h2>
+        </div>
+        <button type="button" className="btn btn-glass btn-full" onClick={onCancelPending}>
+          Batalkan
+        </button>
+      </div>
+    );
+  }
+
+  // Idle: Direct 1-click Create + Inline Pill Join Code (no eyebrow/kicker above heading)
+  const cleanCodeLen = pairing.codeInput.replace(/[^A-Z0-9]/g, '').length;
+
+  return (
+    <div className="glass-card">
+      <div>
+        <h2 className="hero-display">
+          Kirim cepat
+          <span className="hero-display-muted">antar perangkat</span>
+        </h2>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        <button
+          type="button"
+          className="btn obsidian-btn btn-full"
+          disabled={!signalOnline}
+          onClick={onCreateSession}
+        >
+          <QrIcon size={18} />
+          Mulai Sesi Berbagi
+          <ArrowRightIcon size={17} />
+        </button>
+
+        <hr className="divider-hairline" />
+
+        <form className="join-pill-form" onSubmit={pairing.handleJoinSubmit}>
+          <span className="pill-lead-icon" aria-hidden="true">
+            <LinkIcon size={16} />
+          </span>
+          <label htmlFor={codeInputId} className="sr-only">
+            Gabung dengan kode sesi 6 karakter
+          </label>
+          <input
+            id={codeInputId}
+            type="text"
+            inputMode="text"
+            autoComplete="off"
+            autoCapitalize="characters"
+            spellCheck={false}
+            maxLength={7}
+            className="join-pill-input"
+            placeholder="Gabung kode 6 karakter"
+            value={pairing.codeInput}
+            onChange={(e) =>
+              pairing.setCodeInput(
+                e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6),
+              )
+            }
+          />
+          <button
+            type="submit"
+            className="pill-submit-circle"
+            disabled={!signalOnline || cleanCodeLen < 6}
+            aria-label="Hubungkan ke sesi"
+          >
+            <ArrowRightIcon size={17} />
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+interface PairingRightProps {
+  phase: SessionPhase;
+  sessionCode: string | null;
+  hasPendingApproval: boolean;
+  pairing: PairingStateResult;
+}
+
+export function PairingRightSlate({
+  phase,
+  sessionCode,
+  hasPendingApproval,
+  pairing,
+}: PairingRightProps) {
+  // Active waiting QR & big spaced code
+  if (phase === 'waiting-peer' && sessionCode) {
+    const formattedCode = `${sessionCode.slice(0, 3)} ${sessionCode.slice(3)}`;
+
+    return (
+      <section
+        className="porcelain-slate"
+        data-mobile-first={!hasPendingApproval}
+        aria-label="Kode dan QR sesi"
+      >
+        <div className="qr-slate-header">
+          <div>
+            <div className="session-code-hero" aria-label={`Kode sesi ${sessionCode}`}>
+              {formattedCode}
+            </div>
+            <p className="quiet-copy">Pindai QR dari HP atau ketik kode di perangkat tujuan</p>
+          </div>
+          {pairing.remainingText && (
+            <span className="timer-chip tabular">Berlaku {pairing.remainingText}</span>
+          )}
+        </div>
+
+        <div className="qr-stage">
+          {pairing.qrDataUrl && (
+            <div className="qr-frame">
+              <img
+                src={pairing.qrDataUrl}
+                alt={`Kode QR sesi ${sessionCode}`}
+                width={192}
+                height={192}
+              />
+            </div>
+          )}
+
+          <div className="qr-side-info">
+            <h3 className="section-heading">Siap dipindai</h3>
+            <p className="quiet-copy">
+              Sesi terkunci hanya untuk 2 perangkat setelah Anda menyetujui kode 4 digit.
+            </p>
             <div className="code-actions">
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => copyText(shareUrl, 'link')}
+                className="btn obsidian-btn btn-sm"
+                onClick={() => pairing.copyText(pairing.shareUrl, 'link')}
               >
-                {copiedType === 'link' ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
-                {copiedType === 'link' ? 'Tautan Disalin' : 'Salin Tautan'}
+                {pairing.copiedType === 'link' ? <CheckIcon size={15} /> : <LinkIcon size={15} />}
+                {pairing.copiedType === 'link' ? 'Tautan Disalin' : 'Salin Tautan'}
               </button>
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => copyText(sessionCode, 'code')}
+                className="btn btn-glass btn-sm"
+                onClick={() => pairing.copyText(sessionCode, 'code')}
               >
-                {copiedType === 'code' ? <CheckIcon size={15} /> : <QrIcon size={15} />}
-                {copiedType === 'code' ? 'Kode Disalin' : 'Salin Kode'}
+                {pairing.copiedType === 'code' ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
+                {pairing.copiedType === 'code' ? 'Kode Disalin' : 'Salin Kode'}
               </button>
             </div>
-
-            {originOptions.length > 1 && (
-              <div className="lan-select-row">
-                <label htmlFor={originSelectId} className="field-label">
-                  Alamat jaringan untuk QR (pilih IP Wi-Fi laptop agar bisa dibuka dari HP)
-                </label>
-                <select
-                  id={originSelectId}
-                  className="lan-select"
-                  value={selectedOrigin}
-                  onChange={(e) => setSelectedOrigin(e.target.value)}
-                >
-                  {originOptions.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
           </div>
-        )}
-      </div>
-    );
-  }
-
-  // 2) Guest is waiting for host approval
-  if (phase === 'awaiting-approval' && guestPendingInfo) {
-    return (
-      <div className="pairing-stack">
-        <div className="approval-panel">
-          <div className="approval-header">
-            <div className="status-icon-wrap" data-state="pending">
-              <ShieldCheckIcon size={22} />
-            </div>
-            <div>
-              <h2 className="approval-title">
-                Menunggu persetujuan {guestPendingInfo.hostDevice.name}
-              </h2>
-              <p className="approval-sub">
-                Periksa kode verifikasi di layar perangkat tujuan lalu pilih{' '}
-                <strong>Izinkan Terhubung</strong>.
-              </p>
-            </div>
-          </div>
-
-          <div className="sas-box">
-            <span className="sas-label">Kode verifikasi perangkat Anda</span>
-            <span className="sas-code tabular">{guestPendingInfo.verificationCode}</span>
-          </div>
-
-          <button
-            type="button"
-            className="btn btn-secondary btn-full"
-            onClick={onCancelPending}
-          >
-            Batalkan Permintaan
-          </button>
         </div>
-      </div>
+      </section>
     );
   }
 
-  // 3) Connecting P2P
-  if (phase === 'connecting-p2p') {
+  if (phase === 'awaiting-approval' || phase === 'connecting-p2p') {
     return (
-      <div className="session-code-block">
-        <p className="dropzone-title">Membentuk koneksi P2P terenkripsi…</p>
-        <p className="hint-text">
-          Browser sedang menukar jalur WebRTC langsung antar perangkat. Mohon tunggu sebentar.
-        </p>
-      </div>
+      <section className="porcelain-slate" aria-label="Status penyambungan">
+        <div className="idle-slate-body">
+          <div className="idle-stage-hero">
+            <div className="idle-hero-copy">
+              <h3 className="section-heading">
+                {phase === 'awaiting-approval'
+                  ? 'Menunggu izin dari perangkat host'
+                  : 'Membuka 4 jalur WebRTC paralel…'}
+              </h3>
+              <p className="quiet-copy">Area pilih & jatuhkan file akan muncul otomatis</p>
+            </div>
+          </div>
+
+          <div className="idle-optical-strip" aria-hidden="true">
+            <div className="idle-optical-disc" />
+            <div className="idle-optical-veil" />
+            <span className="idle-optical-caption">Enkripsi DTLS aktif antar browser</span>
+          </div>
+        </div>
+      </section>
     );
   }
 
-  // 4) Idle: Choose Create or Join session
+  // Idle desktop slate — zero nested cards, optical glass refraction strip echoing user reference
   return (
-    <div className="pairing-stack">
-      <div>
-        <label htmlFor={deviceInputId} className="field-label">
-          Nama perangkat ini
-        </label>
-        <input
-          id={deviceInputId}
-          type="text"
-          maxLength={48}
-          className="text-input"
-          value={deviceName}
-          onChange={(e) => onDeviceNameChange(e.target.value)}
-          placeholder="Contoh: Laptop Kerja atau HP Utama"
-        />
-      </div>
-
-      <div className="mode-tabs" role="tablist" aria-label="Mode pairing perangkat">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === 'create'}
-          className="mode-tab"
-          onClick={() => setMode('create')}
-        >
-          Mulai Sesi Baru
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === 'join'}
-          className="mode-tab"
-          onClick={() => setMode('join')}
-        >
-          Gabung dengan Kode
-        </button>
-      </div>
-
-      {mode === 'create' ? (
-        <div className="pairing-stack">
-          <p className="hint-text">
-            Buat kode sesi sementara dan QR untuk menghubungkan laptop dan HP. Sesi dikunci
-            maksimal 2 perangkat dan hanya aktif setelah Anda menyetujui perangkat lawan.
-          </p>
-          <button
-            type="button"
-            className="btn btn-primary btn-full"
-            disabled={!signalOnline}
-            onClick={onCreateSession}
-          >
-            <QrIcon size={18} />
-            Mulai Sesi Berbagi
-          </button>
-        </div>
-      ) : (
-        <form className="pairing-stack" onSubmit={handleJoinSubmit}>
-          <div>
-            <label htmlFor={codeInputId} className="field-label">
-              Kode sesi 6 karakter
-            </label>
-            <input
-              id={codeInputId}
-              type="text"
-              inputMode="text"
-              autoComplete="off"
-              autoCapitalize="characters"
-              spellCheck={false}
-              maxLength={7}
-              className="text-input code-input"
-              placeholder="ABC DEF"
-              value={codeInput}
-              onChange={(e) =>
-                setCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6))
-              }
-            />
+    <section
+      className="porcelain-slate"
+      data-idle-desktop-only="true"
+      aria-label="Ringkasan alur berbagi"
+    >
+      <div className="idle-slate-body">
+        <div className="idle-stage-hero">
+          <div className="idle-hero-copy">
+            <h3 className="section-heading">Tanpa unggah ke server</h3>
+            <p className="quiet-copy">
+              File dikirim langsung antar browser melalui 4 jalur paralel dan otomatis bersih saat
+              sesi ditutup.
+            </p>
           </div>
+        </div>
 
-          <button
-            type="submit"
-            className="btn btn-primary btn-full"
-            disabled={!signalOnline || codeInput.replace(/[^A-Z0-9]/g, '').length < 6}
-          >
-            Hubungkan ke Sesi
-          </button>
-        </form>
-      )}
-    </div>
+        <div className="idle-optical-strip">
+          <div className="idle-optical-disc" aria-hidden="true" />
+          <div className="idle-optical-veil" aria-hidden="true" />
+          <span className="idle-optical-caption">
+            Mulai sesi untuk menampilkan QR, lalu jatuhkan foto, video, atau dokumen.
+          </span>
+        </div>
+
+        <ul className="idle-flow-list">
+          <li className="idle-flow-item">
+            <span className="idle-flow-title">
+              <span className="idle-flow-icon">
+                <QrIcon size={16} />
+              </span>
+              Pindai QR / Kode
+            </span>
+            <span className="idle-flow-note">Laptop & HP terhubung instan</span>
+          </li>
+          <li className="idle-flow-item">
+            <span className="idle-flow-title">
+              <span className="idle-flow-icon">
+                <ShieldCheckIcon size={16} />
+              </span>
+              Verifikasi 4 Digit
+            </span>
+            <span className="idle-flow-note">Terkunci hanya 2 perangkat</span>
+          </li>
+          <li className="idle-flow-item">
+            <span className="idle-flow-title">
+              <span className="idle-flow-icon">
+                <UploadCloudIcon size={16} />
+              </span>
+              Transfer 4 Jalur
+            </span>
+            <span className="idle-flow-note">P2P paralel terenkripsi DTLS</span>
+          </li>
+        </ul>
+      </div>
+    </section>
   );
 }

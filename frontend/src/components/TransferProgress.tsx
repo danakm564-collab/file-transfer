@@ -25,10 +25,10 @@ export function TransferProgress({
   }
 
   return (
-    <section aria-labelledby="transfer-section-title">
-      <div className="section-header-row">
-        <h2 id="transfer-section-title" className="section-title">
-          Transfer File ({items.length})
+    <section className="transfer-section" aria-labelledby="transfer-section-title">
+      <div className="transfer-section-head">
+        <h2 id="transfer-section-title" className="transfer-section-title">
+          Transfer ({items.length})
         </h2>
       </div>
 
@@ -46,7 +46,7 @@ export function TransferProgress({
           const progressLabel = `${isSending ? 'Mengirim' : 'Menerima'} ${item.name}`;
 
           return (
-            <li key={item.id} className="transfer-item">
+            <li key={item.id} className="transfer-row">
               <div className="transfer-top">
                 <div className="transfer-file-info">
                   <div className="transfer-dir-icon" title={isSending ? 'Mengirim' : 'Menerima'}>
@@ -70,7 +70,7 @@ export function TransferProgress({
                         <span>{formatSpeed(item.speedBytesPerSec)}</span>
                       )}
                       {isActive && item.etaSeconds !== null && (
-                        <span>Sisa {formatEta(item.etaSeconds)}</span>
+                        <span>{formatEta(item.etaSeconds)}</span>
                       )}
                     </div>
                   </div>
@@ -89,9 +89,9 @@ export function TransferProgress({
                 aria-label={progressLabel}
               />
 
-              <div className="transfer-actions">
+              <div className="transfer-bottom">
                 <span
-                  className="status-badge"
+                  className="transfer-status-text"
                   data-tone={
                     isCompleted ? 'success' : isStopped ? 'danger' : 'neutral'
                   }
@@ -99,7 +99,7 @@ export function TransferProgress({
                   {statusText(item)}
                 </span>
 
-                <div style={{ display: 'flex', gap: '8px' }}>
+                <div className="transfer-btn-group">
                   {(isActive || isOffered) && (
                     <button
                       type="button"
@@ -113,18 +113,18 @@ export function TransferProgress({
                   {isCompleted && !isSending && item.downloadUrl && (
                     <button
                       type="button"
-                      className="btn btn-primary btn-sm"
+                      className="btn obsidian-btn btn-sm"
                       onClick={() => onDownload(item.id)}
                     >
                       <DownloadIcon size={15} />
-                      Simpan File
+                      Simpan
                     </button>
                   )}
 
                   {(isCompleted || isStopped) && (
                     <button
                       type="button"
-                      className="btn btn-secondary btn-sm"
+                      className="btn btn-glass btn-sm"
                       onClick={() => onRemove(item.id)}
                       aria-label={`Hapus ${item.name} dari daftar`}
                     >
@@ -144,18 +144,16 @@ export function TransferProgress({
 function statusText(item: FileTransferItem): string {
   switch (item.status) {
     case 'offered':
-      return item.direction === 'send'
-        ? 'Menunggu konfirmasi penerima…'
-        : 'Menunggu persetujuan Anda…';
+      return item.direction === 'send' ? 'Menunggu penerima' : 'Menunggu persetujuan';
     case 'transferring':
-      return item.direction === 'send' ? 'Mengirim langsung via P2P…' : 'Menerima langsung via P2P…';
+      return item.direction === 'send' ? 'Mengirim' : 'Menerima';
     case 'completed':
-      return item.direction === 'send' ? 'Terkirim' : 'Siap disimpan ke perangkat';
+      return item.direction === 'send' ? 'Terkirim' : 'Siap disimpan';
     case 'rejected':
-      return item.errorMessage || 'Ditolak oleh penerima';
+      return item.errorMessage || 'Ditolak';
     case 'cancelled':
-      return item.errorMessage || 'Transfer dibatalkan';
+      return item.errorMessage || 'Dibatalkan';
     case 'error':
-      return item.errorMessage || 'Terjadi kesalahan transfer';
+      return item.errorMessage || 'Gagal mengirim';
   }
 }
