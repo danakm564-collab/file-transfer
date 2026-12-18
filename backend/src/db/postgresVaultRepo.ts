@@ -138,17 +138,21 @@ export class PostgresVaultRepository implements VaultRepository {
     uploadedBy: string;
     staleBefore: Date;
     now: Date;
+    globalMaxBytes: number;
   }): Promise<
     | { ok: true; data: ReserveUploadResult }
     | {
         ok: false;
-        reason: 'NOT_FOUND' | 'EXPIRED' | 'QUOTA_EXCEEDED';
+        reason: 'NOT_FOUND' | 'EXPIRED' | 'QUOTA_EXCEEDED' | 'GLOBAL_STORAGE_FULL';
         remainingBytes?: number;
         quotaBytes?: number;
+        globalRemainingBytes?: number;
       }
   > {
     return this.withTransaction(async (client) => {
-      // Lock the session row to enforce the 500 MB quota atomically under concurrency
+      // Serialize upload reservations atomically to strictly enforce both per-session (500 MB) and global (<10 GB) caps
+      await client.query(`SELECT pg_advisory_xact_lock(72409500)`);
+
       const sessionRes = await client.query<SessionRow>(
         `SELECT id, code, owner_secret_hash, device_name, quota_bytes, used_bytes, created_at, expires_at
          FROM vault_sessions
@@ -166,14 +170,29 @@ export class PostgresVaultRepository implements VaultRepository {
         return { ok: false as const, reason: 'EXPIRED' as const };
       }
 
-      // Reclaim stale uploading reservations so abandoned uploads never block the 500 MB quota
-      const reclaimedRes = await client.query<{ object_key: string }>(
+      // Reclaim stale uploading reservations across all sessions so abandoned uploads never waste the 10 GB budget
+      const reclaimedRes = await client.query<{ object_key: string; session_id: string }>(
         `DELETE FROM vault_files
-         WHERE session_id = $1 AND status = 'uploading' AND created_at < $2
-         RETURNING object_key`,
-        [session.id, params.staleBefore],
+         WHERE status = 'uploading' AND created_at < $1
+         RETURNING object_key, session_id`,
+        [params.staleBefore],
       );
       const reclaimedObjectKeys = reclaimedRes.rows.map((r) => r.object_key);
+
+      // Also drop already-expired sessions so their bytes immediately free up global free-tier space
+      const expiredRes = await client.query<{ id: string }>(
+        `SELECT id FROM vault_sessions WHERE expires_at <= $1`,
+        [params.now],
+      );
+      const expiredIds = expiredRes.rows.map((r) => r.id);
+      if (expiredIds.length > 0) {
+        const expKeysRes = await client.query<{ object_key: string }>(
+          `SELECT object_key FROM vault_files WHERE session_id = ANY($1::text[])`,
+          [expiredIds],
+        );
+        reclaimedObjectKeys.push(...expKeysRes.rows.map((r) => r.object_key));
+        await client.query(`DELETE FROM vault_sessions WHERE id = ANY($1::text[])`, [expiredIds]);
+      }
 
       const sumRes = await client.query<{ total: string }>(
         `SELECT COALESCE(SUM(size_bytes), 0) AS total
@@ -184,7 +203,6 @@ export class PostgresVaultRepository implements VaultRepository {
       const currentUsed = Number(sumRes.rows[0]?.total ?? 0);
 
       if (currentUsed + params.sizeBytes > session.quotaBytes) {
-        // Persist reclaimed used_bytes accurately
         await client.query(
           `UPDATE vault_sessions SET used_bytes = $2 WHERE id = $1`,
           [session.id, currentUsed],
@@ -194,6 +212,19 @@ export class PostgresVaultRepository implements VaultRepository {
           reason: 'QUOTA_EXCEEDED' as const,
           remainingBytes: Math.max(0, session.quotaBytes - currentUsed),
           quotaBytes: session.quotaBytes,
+        };
+      }
+
+      const globalSumRes = await client.query<{ total: string }>(
+        `SELECT COALESCE(SUM(size_bytes), 0) AS total FROM vault_files`,
+      );
+      const globalUsed = Number(globalSumRes.rows[0]?.total ?? 0);
+
+      if (globalUsed + params.sizeBytes > params.globalMaxBytes) {
+        return {
+          ok: false as const,
+          reason: 'GLOBAL_STORAGE_FULL' as const,
+          globalRemainingBytes: Math.max(0, params.globalMaxBytes - globalUsed),
         };
       }
 
@@ -323,6 +354,13 @@ export class PostgresVaultRepository implements VaultRepository {
         sessionId,
       };
     });
+  }
+
+  public async getGlobalUsedBytes(): Promise<number> {
+    const res = await this.pool.query<{ total: string }>(
+      `SELECT COALESCE(SUM(size_bytes), 0) AS total FROM vault_files`,
+    );
+    return Number(res.rows[0]?.total ?? 0);
   }
 
   public async deleteSessionById(sessionId: string): Promise<string[]> {

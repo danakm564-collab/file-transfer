@@ -15,6 +15,7 @@ const UPLOAD_URL_EXPIRES_SEC = 15 * 60; // 15 minutes to complete upload
 const DOWNLOAD_URL_EXPIRES_SEC = 5 * 60; // 5 minutes per download link
 
 export const DEFAULT_VAULT_QUOTA_BYTES = 500 * 1024 * 1024; // 500 MiB per session
+export const DEFAULT_VAULT_GLOBAL_MAX_BYTES = 9_500_000_000; // 9.5 GB decimal — safety buffer under Cloudflare R2 10 GB free tier
 export const DEFAULT_VAULT_RETENTION_HOURS = 24;
 
 export interface StoredVaultSession {
@@ -71,15 +72,18 @@ export interface VaultRepository {
     uploadedBy: string;
     staleBefore: Date;
     now: Date;
+    globalMaxBytes: number;
   }): Promise<
     | { ok: true; data: ReserveUploadResult }
     | {
         ok: false;
-        reason: 'NOT_FOUND' | 'EXPIRED' | 'QUOTA_EXCEEDED';
+        reason: 'NOT_FOUND' | 'EXPIRED' | 'QUOTA_EXCEEDED' | 'GLOBAL_STORAGE_FULL';
         remainingBytes?: number;
         quotaBytes?: number;
+        globalRemainingBytes?: number;
       }
   >;
+  getGlobalUsedBytes(): Promise<number>;
   markFileReady(params: {
     code: string;
     fileId: string;
@@ -109,6 +113,7 @@ export class VaultServiceError extends Error {
       | 'SESSION_NOT_FOUND'
       | 'SESSION_EXPIRED'
       | 'QUOTA_EXCEEDED'
+      | 'GLOBAL_STORAGE_FULL'
       | 'FILE_NOT_FOUND'
       | 'UPLOAD_INCOMPLETE'
       | 'UNAUTHORIZED',
@@ -146,11 +151,13 @@ function formatMb(bytes: number): string {
 
 export interface VaultServiceOptions {
   quotaBytes?: number;
+  globalMaxBytes?: number;
   retentionHours?: number;
 }
 
 export class VaultService {
   public readonly quotaBytes: number;
+  public readonly globalMaxBytes: number;
   public readonly retentionHours: number;
 
   constructor(
@@ -159,7 +166,12 @@ export class VaultService {
     options: VaultServiceOptions = {},
   ) {
     this.quotaBytes = options.quotaBytes ?? DEFAULT_VAULT_QUOTA_BYTES;
+    this.globalMaxBytes = options.globalMaxBytes ?? DEFAULT_VAULT_GLOBAL_MAX_BYTES;
     this.retentionHours = options.retentionHours ?? DEFAULT_VAULT_RETENTION_HOURS;
+  }
+
+  public async getGlobalUsedBytes(): Promise<number> {
+    return this.repo.getGlobalUsedBytes();
   }
 
   public async createSession(deviceName?: string, now = new Date()): Promise<CreateVaultSessionResponse> {
@@ -266,6 +278,7 @@ export class VaultService {
       uploadedBy,
       staleBefore,
       now,
+      globalMaxBytes: this.globalMaxBytes,
     });
 
     if (!reserved.ok) {
@@ -274,6 +287,17 @@ export class VaultService {
       }
       if (reserved.reason === 'EXPIRED') {
         throw new VaultServiceError(410, 'SESSION_EXPIRED', 'Ruang penyimpanan sudah kedaluwarsa (24 jam).');
+      }
+      if (reserved.reason === 'GLOBAL_STORAGE_FULL') {
+        throw new VaultServiceError(
+          507,
+          'GLOBAL_STORAGE_FULL',
+          'Kapasitas Cloud Sementara sedang penuh (batas aman gratis 10 GB tercapai). Gunakan mode P2P 4 Jalur atau coba beberapa saat lagi.',
+          {
+            globalMaxBytes: this.globalMaxBytes,
+            globalRemainingBytes: reserved.globalRemainingBytes ?? 0,
+          },
+        );
       }
       const remaining = reserved.remainingBytes ?? 0;
       throw new VaultServiceError(

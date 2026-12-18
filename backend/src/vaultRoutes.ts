@@ -1,8 +1,55 @@
-import { Router, type Request, type Response } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import { VaultService, VaultServiceError } from './vaultService.js';
+
+function createIpRateLimiter(maxRequests: number, windowMs: number, message: string) {
+  const buckets = new Map<string, number[]>();
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const existing = buckets.get(key) ?? [];
+    const recent = existing.filter((ts) => now - ts < windowMs);
+
+    if (recent.length >= maxRequests) {
+      buckets.set(key, recent);
+      res.status(429).json({ code: 'RATE_LIMITED', message });
+      return;
+    }
+
+    recent.push(now);
+    buckets.set(key, recent);
+
+    // Opportunistic prune so memory stays tiny
+    if (buckets.size > 2000) {
+      for (const [k, list] of buckets.entries()) {
+        if (list.every((ts) => now - ts >= windowMs)) {
+          buckets.delete(k);
+        }
+      }
+    }
+
+    next();
+  };
+}
 
 export function createVaultRouter(getVaultService: () => VaultService | null): Router {
   const router = Router();
+
+  const limitCreate = createIpRateLimiter(
+    8,
+    60 * 60 * 1000,
+    'Terlalu banyak ruang baru dibuat dari jaringan ini. Silakan tunggu sebentar.',
+  );
+  const limitUpload = createIpRateLimiter(
+    40,
+    15 * 60 * 1000,
+    'Terlalu banyak permintaan upload dalam waktu singkat. Coba lagi beberapa menit lagi.',
+  );
+  const limitRead = createIpRateLimiter(
+    120,
+    5 * 60 * 1000,
+    'Terlalu banyak permintaan. Mohon tunggu sebentar.',
+  );
 
   const requireService = (res: Response): VaultService | null => {
     const svc = getVaultService();
@@ -34,7 +81,7 @@ export function createVaultRouter(getVaultService: () => VaultService | null): R
   };
 
   // Create new 500 MB / 24h Cloud Vault session
-  router.post('/sessions', async (req: Request, res: Response) => {
+  router.post('/sessions', limitCreate, async (req: Request, res: Response) => {
     const svc = requireService(res);
     if (!svc) return;
     try {
@@ -48,7 +95,7 @@ export function createVaultRouter(getVaultService: () => VaultService | null): R
   });
 
   // Fetch existing Cloud Vault session + files + remaining quota
-  router.get('/sessions/:code', async (req: Request, res: Response) => {
+  router.get('/sessions/:code', limitRead, async (req: Request, res: Response) => {
     const svc = requireService(res);
     if (!svc) return;
     try {
@@ -59,8 +106,8 @@ export function createVaultRouter(getVaultService: () => VaultService | null): R
     }
   });
 
-  // Reserve quota (<= 500 MB) and return direct Cloudflare R2 Presigned PUT URL
-  router.post('/sessions/:code/uploads', async (req: Request, res: Response) => {
+  // Reserve quota (<= 500 MB per session & < 10 GB global free-tier cap) and return R2 Presigned PUT URL
+  router.post('/sessions/:code/uploads', limitUpload, async (req: Request, res: Response) => {
     const svc = requireService(res);
     if (!svc) return;
     try {
@@ -101,7 +148,7 @@ export function createVaultRouter(getVaultService: () => VaultService | null): R
   });
 
   // Generate direct Cloudflare R2 Presigned GET URL ($0 egress)
-  router.get('/sessions/:code/files/:fileId/download', async (req: Request, res: Response) => {
+  router.get('/sessions/:code/files/:fileId/download', limitRead, async (req: Request, res: Response) => {
     const svc = requireService(res);
     if (!svc) return;
     try {

@@ -18,6 +18,7 @@ import { CloudflareR2Storage, readR2ConfigFromEnv } from './r2Storage.js';
 import { SessionManager } from './sessionManager.js';
 import { createVaultRouter } from './vaultRoutes.js';
 import {
+  DEFAULT_VAULT_GLOBAL_MAX_BYTES,
   DEFAULT_VAULT_QUOTA_BYTES,
   DEFAULT_VAULT_RETENTION_HOURS,
   VaultService,
@@ -110,6 +111,11 @@ const VAULT_QUOTA_BYTES =
   Number(process.env.VAULT_QUOTA_MB) > 0
     ? Math.floor(Number(process.env.VAULT_QUOTA_MB) * 1024 * 1024)
     : DEFAULT_VAULT_QUOTA_BYTES;
+// Decimal MB (1,000,000 bytes) matching Cloudflare R2 billing; default 9,500 MB (9.5 GB) leaves 500 MB safety buffer under 10 GB free cap
+const VAULT_GLOBAL_MAX_BYTES =
+  Number(process.env.VAULT_GLOBAL_MAX_MB) > 0
+    ? Math.floor(Number(process.env.VAULT_GLOBAL_MAX_MB) * 1_000_000)
+    : DEFAULT_VAULT_GLOBAL_MAX_BYTES;
 const VAULT_RETENTION_HOURS =
   Number(process.env.VAULT_RETENTION_HOURS) > 0
     ? Number(process.env.VAULT_RETENTION_HOURS)
@@ -139,13 +145,16 @@ async function initCloudVault(): Promise<void> {
     const storage = new CloudflareR2Storage(r2Config);
     vaultService = new VaultService(vaultRepo, storage, {
       quotaBytes: VAULT_QUOTA_BYTES,
+      globalMaxBytes: VAULT_GLOBAL_MAX_BYTES,
       retentionHours: VAULT_RETENTION_HOURS,
     });
 
     console.log(
       `[Private Share] Cloud Vault aktif: Neon Postgres + Cloudflare R2 (${Math.round(
         VAULT_QUOTA_BYTES / (1024 * 1024),
-      )} MB/sesi, kedaluwarsa ${VAULT_RETENTION_HOURS} jam).`,
+      )} MB/sesi, batas global ${(VAULT_GLOBAL_MAX_BYTES / 1_000_000_000).toFixed(
+        1,
+      )} GB, kedaluwarsa ${VAULT_RETENTION_HOURS} jam).`,
     );
 
     // Run initial cleanup + periodic 10-minute expiration sweep
@@ -166,13 +175,23 @@ async function initCloudVault(): Promise<void> {
 
 app.use('/api/vault', createVaultRouter(() => vaultService));
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', async (_req, res) => {
   const stats = sessionManager.getStats();
+  let globalUsedBytes = 0;
+  if (vaultService) {
+    try {
+      globalUsedBytes = await vaultService.getGlobalUsedBytes();
+    } catch {
+      // Ignore transient DB read error on health ping
+    }
+  }
   res.json({
     status: 'ok',
     p2pSignaling: 'ephemeral-memory-only',
     cloudVaultEnabled: Boolean(vaultService),
     cloudVaultQuotaMb: Math.round(VAULT_QUOTA_BYTES / (1024 * 1024)),
+    cloudVaultGlobalMaxGb: Number((VAULT_GLOBAL_MAX_BYTES / 1_000_000_000).toFixed(2)),
+    cloudVaultGlobalUsedMb: Number((globalUsedBytes / 1_000_000).toFixed(2)),
     cloudVaultRetentionHours: VAULT_RETENTION_HOURS,
     activeSessions: stats.activeSessions,
     connectedPeers: stats.connectedPeers,

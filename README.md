@@ -107,7 +107,7 @@ Selain mode **P2P 4 Jalur Langsung**, aplikasi ini mendukung mode **Cloud 24 Jam
    - `R2_ACCESS_KEY_ID`
    - `R2_SECRET_ACCESS_KEY`
    - `R2_BUCKET_NAME`
-   - Opsional: `VAULT_QUOTA_MB=500`, `VAULT_RETENTION_HOURS=24`
+   - Opsional (sudah ada default aman): `VAULT_QUOTA_MB=500`, `VAULT_GLOBAL_MAX_MB=9500` *(9,5 GB agar selalu di bawah batas gratis 10 GB Cloudflare R2)*, `VAULT_RETENTION_HOURS=24`
    *(Lihat contoh lengkap di [backend/.env.example](./backend/.env.example).)*
 
 ### Konfigurasi Relay (TURN) Opsional

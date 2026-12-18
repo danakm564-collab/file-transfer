@@ -54,13 +54,15 @@ class InMemoryVaultRepo implements VaultRepository {
     uploadedBy: string;
     staleBefore: Date;
     now: Date;
+    globalMaxBytes: number;
   }): Promise<
     | { ok: true; data: ReserveUploadResult }
     | {
         ok: false;
-        reason: 'NOT_FOUND' | 'EXPIRED' | 'QUOTA_EXCEEDED';
+        reason: 'NOT_FOUND' | 'EXPIRED' | 'QUOTA_EXCEEDED' | 'GLOBAL_STORAGE_FULL';
         remainingBytes?: number;
         quotaBytes?: number;
+        globalRemainingBytes?: number;
       }
   > {
     const session = Array.from(this.sessions.values()).find((s) => s.code === params.code);
@@ -69,11 +71,7 @@ class InMemoryVaultRepo implements VaultRepository {
 
     const reclaimedObjectKeys: string[] = [];
     for (const [fid, f] of this.files.entries()) {
-      if (
-        f.sessionId === session.id &&
-        f.status === 'uploading' &&
-        f.createdAt.getTime() < params.staleBefore.getTime()
-      ) {
+      if (f.status === 'uploading' && f.createdAt.getTime() < params.staleBefore.getTime()) {
         reclaimedObjectKeys.push(f.objectKey);
         this.files.delete(fid);
       }
@@ -90,6 +88,15 @@ class InMemoryVaultRepo implements VaultRepository {
         reason: 'QUOTA_EXCEEDED',
         remainingBytes: Math.max(0, session.quotaBytes - currentUsed),
         quotaBytes: session.quotaBytes,
+      };
+    }
+
+    const globalUsed = Array.from(this.files.values()).reduce((sum, f) => sum + f.sizeBytes, 0);
+    if (globalUsed + params.sizeBytes > params.globalMaxBytes) {
+      return {
+        ok: false,
+        reason: 'GLOBAL_STORAGE_FULL',
+        globalRemainingBytes: Math.max(0, params.globalMaxBytes - globalUsed),
       };
     }
 
@@ -150,6 +157,10 @@ class InMemoryVaultRepo implements VaultRepository {
       .filter((f) => f.sessionId === session.id)
       .reduce((sum, f) => sum + f.sizeBytes, 0);
     return { deletedObjectKey: file.objectKey, sessionId: session.id };
+  }
+
+  async getGlobalUsedBytes(): Promise<number> {
+    return Array.from(this.files.values()).reduce((sum, f) => sum + f.sizeBytes, 0);
   }
 
   async deleteSessionById(sessionId: string): Promise<string[]> {
@@ -305,4 +316,46 @@ test('verifies ownerSecret before allowing full session deletion', async () => {
     () => svc.getSession(created.session.code),
     (err: unknown) => err instanceof VaultServiceError && err.code === 'SESSION_NOT_FOUND',
   );
+});
+
+test('enforces global storage hard cap across multiple sessions to stay inside R2 10 GB free tier', async () => {
+  const repo = new InMemoryVaultRepo();
+  const r2 = new FakeR2Storage();
+  const mb500 = 500 * 1024 * 1024;
+  // Simulate a 900 MB global ceiling across multiple users
+  const svc = new VaultService(repo, r2, {
+    quotaBytes: mb500,
+    globalMaxBytes: 900 * 1024 * 1024,
+  });
+
+  const s1 = await svc.createSession('User A');
+  const s2 = await svc.createSession('User B');
+
+  const up1 = await svc.requestUpload(s1.session.code, {
+    fileName: 'a.zip',
+    sizeBytes: mb500,
+  });
+  r2.objects.set(`vault/${s1.session.code}/${up1.fileId}/a.zip`, mb500);
+  await svc.completeUpload(s1.session.code, up1.fileId);
+
+  // User B tries to upload 450 MB (within their 500 MB session quota, but 500 + 450 > 900 MB global cap!)
+  await assert.rejects(
+    () =>
+      svc.requestUpload(s2.session.code, {
+        fileName: 'b.zip',
+        sizeBytes: 450 * 1024 * 1024,
+      }),
+    (err: unknown) =>
+      err instanceof VaultServiceError &&
+      err.code === 'GLOBAL_STORAGE_FULL' &&
+      err.statusCode === 507,
+  );
+
+  // Once User A deletes their session, User B can upload freely
+  await svc.deleteSession(s1.session.code, s1.ownerSecret);
+  const up2 = await svc.requestUpload(s2.session.code, {
+    fileName: 'b.zip',
+    sizeBytes: 450 * 1024 * 1024,
+  });
+  assert.ok(up2.uploadUrl.startsWith('https://r2.test/put/'));
 });
