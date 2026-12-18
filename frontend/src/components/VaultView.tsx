@@ -432,13 +432,22 @@ export function VaultRightSlate({
                         <span>
                           {formatBytes(up.loadedBytes)} / {formatBytes(up.size)}
                         </span>
-                        {up.status === 'uploading' && up.speedBytesPerSec > 0 && (
-                          <span>{formatSpeed(up.speedBytesPerSec)}</span>
-                        )}
-                        {up.status === 'uploading' && up.etaSeconds !== null && (
-                          <span>{formatEta(up.etaSeconds)}</span>
-                        )}
                       </div>
+                      {up.status === 'uploading' && (
+                        <div className="transfer-telemetry tabular">
+                          <span>
+                            {up.speedBytesPerSec > 0
+                              ? formatSpeed(up.speedBytesPerSec)
+                              : 'Menghitung…'}
+                          </span>
+                          {up.etaSeconds !== null && up.speedBytesPerSec > 0 && (
+                            <>
+                              <span className="telemetry-sep" aria-hidden="true">·</span>
+                              <span>{formatEta(up.etaSeconds)}</span>
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                   <span className="transfer-percent tabular">
@@ -519,6 +528,7 @@ export function VaultRightSlate({
                       </div>
                       <div className="transfer-meta tabular">
                         <span>{formatBytes(file.sizeBytes)}</span>
+                        <span className="telemetry-sep" aria-hidden="true">·</span>
                         <span>Dari {file.uploadedBy}</span>
                       </div>
                     </div>

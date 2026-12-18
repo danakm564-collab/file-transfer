@@ -76,6 +76,7 @@ export function ReceiveModal({
                 </div>
                 <div className="transfer-meta tabular">
                   <span>{formatBytes(offer.size)}</span>
+                  <span className="telemetry-sep" aria-hidden="true">·</span>
                   <span>{offer.mimeType}</span>
                 </div>
               </div>

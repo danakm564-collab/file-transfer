@@ -66,13 +66,22 @@ export function TransferProgress({
                           ? `${formatBytes(item.transferredBytes)} / ${formatBytes(item.size)}`
                           : formatBytes(item.size)}
                       </span>
-                      {isActive && item.speedBytesPerSec > 0 && (
-                        <span>{formatSpeed(item.speedBytesPerSec)}</span>
-                      )}
-                      {isActive && item.etaSeconds !== null && (
-                        <span>{formatEta(item.etaSeconds)}</span>
-                      )}
                     </div>
+                    {isActive && (
+                      <div className="transfer-telemetry tabular">
+                        <span>
+                          {item.speedBytesPerSec > 0
+                            ? formatSpeed(item.speedBytesPerSec)
+                            : 'Menghitung…'}
+                        </span>
+                        {item.etaSeconds !== null && item.speedBytesPerSec > 0 && (
+                          <>
+                            <span className="telemetry-sep" aria-hidden="true">·</span>
+                            <span>{formatEta(item.etaSeconds)}</span>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 

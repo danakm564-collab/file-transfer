@@ -1347,9 +1347,30 @@ button.device-chip:hover {
   font-size: 0.78rem;
   color: var(--color-ink-muted);
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 10px;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
   margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.transfer-telemetry {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--color-ink-subtle);
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin-top: 2px;
+  white-space: nowrap;
+  min-height: 1.2em;
+}
+
+.telemetry-sep {
+  opacity: 0.45;
 }
 
 .transfer-percent {
