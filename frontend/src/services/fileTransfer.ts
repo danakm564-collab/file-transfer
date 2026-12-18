@@ -1,0 +1,892 @@
+import type {
+  DataChannelControlMessage,
+  FileOfferPayload,
+  FileTransferItem,
+} from '../../../shared/types';
+
+export const CHUNK_HEADER_BYTES = 8;
+const DEFAULT_CHUNK_SIZE = 64 * 1024; // 64 KiB fallback if SCTP maxMessageSize unavailable
+const MIN_CHUNK_SIZE = 16 * 1024;
+const MAX_CHUNK_SIZE = 240 * 1024; // 240 KiB — maximizes throughput on modern 256 KiB SCTP peers
+const READ_BLOCK_SIZE = 4 * 1024 * 1024; // 4 MiB sequential read-ahead disk block
+const HIGH_WATER_MARK = 6 * 1024 * 1024; // 6 MiB send pipeline cushion (well below 16 MiB hard cap)
+const LOW_WATER_MARK = 2 * 1024 * 1024; // 2 MiB wake-up threshold prevents SCTP starvation
+const COMPACT_BLOB_BYTES = 16 * 1024 * 1024; // 16 MiB intermediate Blob compaction on receiver
+const PROGRESS_EMIT_INTERVAL_MS = 100;
+
+export function chooseSafeChunkSize(sctpMaxMessageSize: number): number {
+  if (!Number.isFinite(sctpMaxMessageSize) || sctpMaxMessageSize <= 0) {
+    return DEFAULT_CHUNK_SIZE;
+  }
+  const usable = Math.floor(sctpMaxMessageSize) - CHUNK_HEADER_BYTES - 1024;
+  return Math.max(MIN_CHUNK_SIZE, Math.min(MAX_CHUNK_SIZE, usable));
+}
+
+export function encodeChunkPacket(
+  numericId: number,
+  chunkSeq: number,
+  payload: Uint8Array,
+): ArrayBuffer {
+  const packet = new Uint8Array(CHUNK_HEADER_BYTES + payload.byteLength);
+  const view = new DataView(packet.buffer);
+  view.setUint32(0, numericId >>> 0, false);
+  view.setUint32(4, chunkSeq >>> 0, false);
+  packet.set(payload, CHUNK_HEADER_BYTES);
+  return packet.buffer;
+}
+
+export function decodeChunkPacket(buffer: ArrayBuffer): {
+  numericId: number;
+  chunkSeq: number;
+  payload: Uint8Array;
+} | null {
+  if (buffer.byteLength < CHUNK_HEADER_BYTES) return null;
+  const view = new DataView(buffer);
+  const numericId = view.getUint32(0, false);
+  const chunkSeq = view.getUint32(4, false);
+  // Zero-copy view directly over payload bytes
+  const payload = new Uint8Array(buffer, CHUNK_HEADER_BYTES);
+  return { numericId, chunkSeq, payload };
+}
+
+/**
+ * Reassembles unordered reliable chunks in exact sequence with zero extra byte copies
+ * and periodic Blob compaction to keep mobile memory/GC smooth on large transfers.
+ */
+export class OrderedChunkAssembler {
+  private readonly pendingSlots = new Map<number, Uint8Array>();
+  private nextContiguousSeq = 0;
+  private contiguousChunks: Uint8Array<ArrayBuffer>[] = [];
+  private contiguousBytes = 0;
+  private compactedBlobs: Blob[] = [];
+  public receivedChunks = 0;
+  public receivedBytes = 0;
+
+  constructor(
+    public readonly totalChunks: number,
+    public readonly expectedBytes: number,
+    private readonly compactThresholdBytes = COMPACT_BLOB_BYTES,
+  ) {}
+
+  public addChunk(seq: number, payload: Uint8Array): boolean {
+    if (
+      seq < this.nextContiguousSeq ||
+      seq >= this.totalChunks ||
+      this.pendingSlots.has(seq)
+    ) {
+      return false;
+    }
+
+    this.pendingSlots.set(seq, payload);
+    this.receivedChunks += 1;
+    this.receivedBytes += payload.byteLength;
+
+    while (this.pendingSlots.has(this.nextContiguousSeq)) {
+      const part = this.pendingSlots.get(this.nextContiguousSeq)!;
+      this.pendingSlots.delete(this.nextContiguousSeq);
+      this.contiguousChunks.push(part as Uint8Array<ArrayBuffer>);
+      this.contiguousBytes += part.byteLength;
+      this.nextContiguousSeq += 1;
+
+      if (this.contiguousBytes >= this.compactThresholdBytes) {
+        this.compactedBlobs.push(new Blob(this.contiguousChunks));
+        this.contiguousChunks = [];
+        this.contiguousBytes = 0;
+      }
+    }
+
+    return true;
+  }
+
+  public isComplete(): boolean {
+    return (
+      this.receivedChunks === this.totalChunks &&
+      this.nextContiguousSeq === this.totalChunks &&
+      this.receivedBytes === this.expectedBytes
+    );
+  }
+
+  public finalizeBlob(mimeType: string): Blob {
+    const parts: BlobPart[] = [...this.compactedBlobs, ...this.contiguousChunks];
+    const blob = new Blob(parts, { type: mimeType });
+    this.clear();
+    return blob;
+  }
+
+  public clear(): void {
+    this.pendingSlots.clear();
+    this.contiguousChunks = [];
+    this.compactedBlobs = [];
+    this.contiguousBytes = 0;
+  }
+}
+
+export function sanitizeFileName(name: string): string {
+  const cleaned = name
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .replace(/[\\/]+/g, '_')
+    .trim();
+  return cleaned.slice(0, 200) || 'file-tanpa-nama';
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const value = bytes / 1024 ** idx;
+  return `${value >= 100 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
+}
+
+export function formatSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 B/d';
+  return `${formatBytes(bytesPerSec)}/d`;
+}
+
+export function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return '';
+  if (seconds < 1) return '< 1 dtk';
+  if (seconds < 60) return `${Math.ceil(seconds)} dtk`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.ceil(seconds % 60);
+  return secs > 0 ? `${mins} mnt ${secs} dtk` : `${mins} mnt`;
+}
+
+interface OutgoingRecord {
+  item: FileTransferItem;
+  file: File;
+  chunkSize: number;
+  abortController: AbortController;
+  startedAt: number;
+  lastEmitAt: number;
+  lastSampleBytes: number;
+  lastSampleAt: number;
+}
+
+interface IncomingRecord {
+  item: FileTransferItem;
+  offer: FileOfferPayload;
+  assembler: OrderedChunkAssembler;
+  completeSignaled: boolean;
+  blob: Blob | null;
+  startedAt: number;
+  lastEmitAt: number;
+  lastSampleBytes: number;
+  lastSampleAt: number;
+}
+
+export interface FileTransferCallbacks {
+  onTransfersChange: (items: FileTransferItem[]) => void;
+  onPendingOffersChange: (offers: FileOfferPayload[]) => void;
+  onStatusAnnouncement: (message: string) => void;
+}
+
+export class FileTransferManager {
+  private controlChannel: RTCDataChannel | null = null;
+  private dataChannel: RTCDataChannel | null = null;
+  private chunkSize = DEFAULT_CHUNK_SIZE;
+  private autoAccept = false;
+  private nextNumericId = 1;
+
+  private readonly outgoing = new Map<string, OutgoingRecord>();
+  private readonly incoming = new Map<string, IncomingRecord>();
+  private readonly incomingByNumericId = new Map<number, IncomingRecord>();
+  private readonly pendingOffers = new Map<string, FileOfferPayload>();
+
+  private readonly sendQueue: string[] = [];
+  private isPumpingQueue = false;
+
+  constructor(private readonly callbacks: FileTransferCallbacks) {}
+
+  public setAutoAccept(enabled: boolean): void {
+    this.autoAccept = enabled;
+    if (enabled && this.pendingOffers.size > 0) {
+      this.acceptAllOffers();
+    }
+  }
+
+  public attachChannels(
+    controlChannel: RTCDataChannel | null,
+    dataChannel: RTCDataChannel | null,
+    maxMessageSize: number,
+  ): void {
+    this.controlChannel = controlChannel;
+    this.dataChannel = dataChannel;
+    this.chunkSize = chooseSafeChunkSize(maxMessageSize);
+
+    if (!controlChannel || !dataChannel) {
+      for (const rec of this.outgoing.values()) {
+        if (rec.item.status === 'transferring' || rec.item.status === 'offered') {
+          rec.abortController.abort();
+          rec.item.status = 'cancelled';
+          rec.item.errorMessage = 'Koneksi P2P terputus.';
+        }
+      }
+      for (const rec of this.incoming.values()) {
+        if (rec.item.status === 'transferring' || rec.item.status === 'offered') {
+          rec.assembler.clear();
+          rec.item.status = 'cancelled';
+          rec.item.errorMessage = 'Koneksi P2P terputus.';
+        }
+      }
+      this.pendingOffers.clear();
+      this.emitState();
+    }
+  }
+
+  public offerFiles(files: File[]): void {
+    if (
+      !this.controlChannel ||
+      this.controlChannel.readyState !== 'open' ||
+      !this.dataChannel ||
+      this.dataChannel.readyState !== 'open'
+    ) {
+      this.callbacks.onStatusAnnouncement('Perangkat belum terhubung untuk mengirim file.');
+      return;
+    }
+
+    for (const file of files) {
+      const id =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const numericId = this.nextNumericId++;
+      const safeName = sanitizeFileName(file.name);
+      const chunkSize = this.chunkSize;
+      const totalChunks = file.size === 0 ? 0 : Math.ceil(file.size / chunkSize);
+
+      const offer: FileOfferPayload = {
+        transferId: id,
+        numericId,
+        name: safeName,
+        size: file.size,
+        mimeType: file.type || 'application/octet-stream',
+        chunkSize,
+        totalChunks,
+      };
+
+      const item: FileTransferItem = {
+        id,
+        numericId,
+        direction: 'send',
+        name: safeName,
+        size: file.size,
+        mimeType: offer.mimeType,
+        transferredBytes: 0,
+        progress: 0,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        status: 'offered',
+        createdAt: Date.now(),
+      };
+
+      this.outgoing.set(id, {
+        item,
+        file,
+        chunkSize,
+        abortController: new AbortController(),
+        startedAt: 0,
+        lastEmitAt: 0,
+        lastSampleBytes: 0,
+        lastSampleAt: 0,
+      });
+
+      this.sendControl({ type: 'file-offer', offer });
+    }
+
+    this.emitState();
+  }
+
+  public acceptOffer(transferId: string): void {
+    const offer = this.pendingOffers.get(transferId);
+    if (!offer) return;
+
+    this.pendingOffers.delete(transferId);
+    const rec = this.incoming.get(transferId);
+    if (rec) {
+      rec.item.status = 'transferring';
+      rec.startedAt = performance.now();
+      rec.lastSampleAt = rec.startedAt;
+      rec.lastSampleBytes = 0;
+    }
+
+    this.sendControl({ type: 'file-accept', transferId });
+    this.emitState();
+  }
+
+  public acceptAllOffers(): void {
+    const ids = Array.from(this.pendingOffers.keys());
+    for (const id of ids) {
+      this.acceptOffer(id);
+    }
+  }
+
+  public rejectOffer(transferId: string): void {
+    const offer = this.pendingOffers.get(transferId);
+    if (!offer) return;
+
+    this.pendingOffers.delete(transferId);
+    const rec = this.incoming.get(transferId);
+    if (rec) {
+      rec.item.status = 'rejected';
+      rec.assembler.clear();
+      this.incomingByNumericId.delete(rec.item.numericId);
+    }
+
+    this.sendControl({
+      type: 'file-reject',
+      transferId,
+      reason: 'Ditolak oleh penerima.',
+    });
+    this.emitState();
+  }
+
+  public cancelTransfer(transferId: string): void {
+    const outRec = this.outgoing.get(transferId);
+    if (outRec && (outRec.item.status === 'offered' || outRec.item.status === 'transferring')) {
+      outRec.abortController.abort();
+      outRec.item.status = 'cancelled';
+      outRec.item.speedBytesPerSec = 0;
+      outRec.item.etaSeconds = null;
+      this.sendControl({
+        type: 'file-cancel',
+        transferId,
+        reason: 'Dibatalkan oleh pengirim.',
+      });
+      this.callbacks.onStatusAnnouncement(`Pengiriman ${outRec.item.name} dibatalkan.`);
+      this.emitState();
+      return;
+    }
+
+    const inRec = this.incoming.get(transferId);
+    if (inRec && (inRec.item.status === 'offered' || inRec.item.status === 'transferring')) {
+      this.pendingOffers.delete(transferId);
+      inRec.assembler.clear();
+      this.incomingByNumericId.delete(inRec.item.numericId);
+      inRec.item.status = 'cancelled';
+      inRec.item.speedBytesPerSec = 0;
+      inRec.item.etaSeconds = null;
+      this.sendControl({
+        type: 'file-cancel',
+        transferId,
+        reason: 'Dibatalkan oleh penerima.',
+      });
+      this.callbacks.onStatusAnnouncement(`Penerimaan ${inRec.item.name} dibatalkan.`);
+      this.emitState();
+    }
+  }
+
+  public triggerDownload(transferId: string): boolean {
+    const rec = this.incoming.get(transferId);
+    if (!rec || !rec.item.downloadUrl) return false;
+
+    const anchor = document.createElement('a');
+    anchor.href = rec.item.downloadUrl;
+    anchor.download = rec.item.name;
+    anchor.rel = 'noopener';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    return true;
+  }
+
+  public removeFinishedItem(transferId: string): void {
+    const outRec = this.outgoing.get(transferId);
+    if (outRec && outRec.item.status !== 'transferring' && outRec.item.status !== 'offered') {
+      this.outgoing.delete(transferId);
+      this.emitState();
+      return;
+    }
+
+    const inRec = this.incoming.get(transferId);
+    if (inRec && inRec.item.status !== 'transferring' && inRec.item.status !== 'offered') {
+      if (inRec.item.downloadUrl) {
+        URL.revokeObjectURL(inRec.item.downloadUrl);
+      }
+      inRec.assembler.clear();
+      inRec.blob = null;
+      this.incomingByNumericId.delete(inRec.item.numericId);
+      this.incoming.delete(transferId);
+      this.emitState();
+    }
+  }
+
+  public handleControlRaw(raw: string): void {
+    try {
+      const msg = JSON.parse(raw) as DataChannelControlMessage;
+      this.handleControlMessage(msg);
+    } catch {
+      // Ignore malformed control message
+    }
+  }
+
+  public handleBinaryChunk(buffer: ArrayBuffer): void {
+    const decoded = decodeChunkPacket(buffer);
+    if (!decoded) return;
+
+    const rec = this.incomingByNumericId.get(decoded.numericId);
+    if (!rec || rec.item.status !== 'transferring') return;
+
+    const accepted = rec.assembler.addChunk(decoded.chunkSeq, decoded.payload);
+    if (!accepted) return;
+
+    rec.item.transferredBytes = rec.assembler.receivedBytes;
+
+    const now = performance.now();
+    this.updateMetrics(rec, now);
+
+    if (rec.assembler.isComplete()) {
+      this.finalizeIncoming(rec);
+      return;
+    }
+
+    if (now - rec.lastEmitAt >= PROGRESS_EMIT_INTERVAL_MS) {
+      rec.lastEmitAt = now;
+      this.emitState();
+    }
+  }
+
+  public reset(): void {
+    for (const rec of this.outgoing.values()) {
+      rec.abortController.abort();
+    }
+    for (const rec of this.incoming.values()) {
+      if (rec.item.downloadUrl) {
+        URL.revokeObjectURL(rec.item.downloadUrl);
+      }
+      rec.assembler.clear();
+      rec.blob = null;
+    }
+
+    this.outgoing.clear();
+    this.incoming.clear();
+    this.incomingByNumericId.clear();
+    this.pendingOffers.clear();
+    this.sendQueue.length = 0;
+    this.isPumpingQueue = false;
+    this.emitState();
+  }
+
+  private handleControlMessage(msg: DataChannelControlMessage): void {
+    switch (msg.type) {
+      case 'file-offer': {
+        const safeSize = Math.max(0, Number(msg.offer.size) || 0);
+        const safeTotalChunks = Math.max(0, Math.floor(Number(msg.offer.totalChunks) || 0));
+        const safeOffer: FileOfferPayload = {
+          ...msg.offer,
+          name: sanitizeFileName(msg.offer.name),
+          size: safeSize,
+          totalChunks: safeTotalChunks,
+        };
+
+        const item: FileTransferItem = {
+          id: safeOffer.transferId,
+          numericId: safeOffer.numericId,
+          direction: 'receive',
+          name: safeOffer.name,
+          size: safeOffer.size,
+          mimeType: safeOffer.mimeType || 'application/octet-stream',
+          transferredBytes: 0,
+          progress: 0,
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          status: 'offered',
+          createdAt: Date.now(),
+        };
+
+        const rec: IncomingRecord = {
+          item,
+          offer: safeOffer,
+          assembler: new OrderedChunkAssembler(safeOffer.totalChunks, safeOffer.size),
+          completeSignaled: false,
+          blob: null,
+          startedAt: 0,
+          lastEmitAt: 0,
+          lastSampleBytes: 0,
+          lastSampleAt: 0,
+        };
+
+        this.incoming.set(safeOffer.transferId, rec);
+        this.incomingByNumericId.set(safeOffer.numericId, rec);
+        this.pendingOffers.set(safeOffer.transferId, safeOffer);
+
+        if (this.autoAccept) {
+          this.acceptOffer(safeOffer.transferId);
+          return;
+        }
+
+        this.callbacks.onStatusAnnouncement(
+          `File masuk ditawarkan: ${safeOffer.name} (${formatBytes(safeOffer.size)}).`,
+        );
+        this.emitState();
+        return;
+      }
+
+      case 'file-accept': {
+        const outRec = this.outgoing.get(msg.transferId);
+        if (!outRec || outRec.item.status !== 'offered') return;
+        outRec.item.status = 'transferring';
+        this.sendQueue.push(msg.transferId);
+        this.emitState();
+        void this.pumpSendQueue();
+        return;
+      }
+
+      case 'file-reject': {
+        const outRec = this.outgoing.get(msg.transferId);
+        if (!outRec) return;
+        outRec.abortController.abort();
+        outRec.item.status = 'rejected';
+        outRec.item.errorMessage = msg.reason || 'Ditolak oleh penerima.';
+        this.callbacks.onStatusAnnouncement(`${outRec.item.name} ditolak oleh penerima.`);
+        this.emitState();
+        return;
+      }
+
+      case 'file-cancel': {
+        const outRec = this.outgoing.get(msg.transferId);
+        if (outRec && (outRec.item.status === 'offered' || outRec.item.status === 'transferring')) {
+          outRec.abortController.abort();
+          outRec.item.status = 'cancelled';
+          outRec.item.errorMessage = msg.reason || 'Dibatalkan oleh penerima.';
+          outRec.item.speedBytesPerSec = 0;
+          outRec.item.etaSeconds = null;
+          this.callbacks.onStatusAnnouncement(`${outRec.item.name} dibatalkan oleh penerima.`);
+          this.emitState();
+          return;
+        }
+
+        const inRec = this.incoming.get(msg.transferId);
+        if (inRec && (inRec.item.status === 'offered' || inRec.item.status === 'transferring')) {
+          this.pendingOffers.delete(msg.transferId);
+          inRec.assembler.clear();
+          this.incomingByNumericId.delete(inRec.item.numericId);
+          inRec.item.status = 'cancelled';
+          inRec.item.errorMessage = msg.reason || 'Dibatalkan oleh pengirim.';
+          inRec.item.speedBytesPerSec = 0;
+          inRec.item.etaSeconds = null;
+          this.callbacks.onStatusAnnouncement(`${inRec.item.name} dibatalkan oleh pengirim.`);
+          this.emitState();
+        }
+        return;
+      }
+
+      case 'file-complete': {
+        const inRec = this.incoming.get(msg.transferId);
+        if (!inRec || inRec.item.status !== 'transferring') return;
+
+        inRec.completeSignaled = true;
+        if (inRec.assembler.isComplete()) {
+          this.finalizeIncoming(inRec);
+        }
+        return;
+      }
+
+      case 'file-received-ack': {
+        const outRec = this.outgoing.get(msg.transferId);
+        if (!outRec) return;
+        if (outRec.item.status === 'transferring') {
+          outRec.item.progress = 100;
+          outRec.item.transferredBytes = outRec.item.size;
+          outRec.item.status = 'completed';
+          outRec.item.speedBytesPerSec = 0;
+          outRec.item.etaSeconds = 0;
+          outRec.item.completedAt = Date.now();
+          this.callbacks.onStatusAnnouncement(`${outRec.item.name} selesai dikirim.`);
+          this.emitState();
+        }
+        return;
+      }
+    }
+  }
+
+  private finalizeIncoming(rec: IncomingRecord): void {
+    if (rec.item.status !== 'transferring') return;
+
+    const blob = rec.assembler.finalizeBlob(rec.offer.mimeType);
+    this.incomingByNumericId.delete(rec.item.numericId);
+
+    const url = URL.createObjectURL(blob);
+    rec.blob = blob;
+    rec.item.downloadUrl = url;
+    rec.item.transferredBytes = rec.offer.size;
+    rec.item.progress = 100;
+    rec.item.status = 'completed';
+    rec.item.speedBytesPerSec = 0;
+    rec.item.etaSeconds = 0;
+    rec.item.completedAt = Date.now();
+
+    this.sendControl({ type: 'file-received-ack', transferId: rec.item.id });
+    this.callbacks.onStatusAnnouncement(`${rec.item.name} selesai diterima dan siap disimpan.`);
+    this.emitState();
+  }
+
+  private async pumpSendQueue(): Promise<void> {
+    if (this.isPumpingQueue) return;
+    this.isPumpingQueue = true;
+
+    try {
+      while (this.sendQueue.length > 0) {
+        const nextId = this.sendQueue.shift();
+        if (!nextId) continue;
+        const rec = this.outgoing.get(nextId);
+        if (!rec || rec.item.status !== 'transferring') continue;
+        await this.streamFile(rec);
+      }
+    } finally {
+      this.isPumpingQueue = false;
+    }
+  }
+
+  private async streamFile(rec: OutgoingRecord): Promise<void> {
+    const dataChannel = this.dataChannel;
+    if (!dataChannel || dataChannel.readyState !== 'open') {
+      rec.item.status = 'error';
+      rec.item.errorMessage = 'Jalur transfer P2P tidak terbuka.';
+      this.emitState();
+      return;
+    }
+
+    const { file, chunkSize, abortController } = rec;
+    rec.startedAt = performance.now();
+    rec.lastSampleAt = rec.startedAt;
+    rec.lastSampleBytes = 0;
+
+    // Reusable packet scratch buffer avoids per-chunk heap allocation & GC churn
+    const scratch = new Uint8Array(CHUNK_HEADER_BYTES + chunkSize);
+    const scratchView = new DataView(scratch.buffer);
+    scratchView.setUint32(0, rec.item.numericId >>> 0, false);
+
+    // Double-buffered sequential disk read-ahead (4 MiB blocks)
+    let nextReadOffset = Math.min(READ_BLOCK_SIZE, file.size);
+    let nextBlockPromise: Promise<ArrayBuffer> | null =
+      file.size > 0 ? file.slice(0, nextReadOffset).arrayBuffer() : null;
+
+    let seq = 0;
+    let pushedBytes = 0;
+
+    try {
+      while (nextBlockPromise !== null) {
+        const blockBuf = await nextBlockPromise;
+        if (abortController.signal.aborted || dataChannel.readyState !== 'open') {
+          return;
+        }
+
+        // Kick off next 4 MiB disk read immediately in parallel while sending current block
+        if (nextReadOffset < file.size) {
+          const end = Math.min(nextReadOffset + READ_BLOCK_SIZE, file.size);
+          nextBlockPromise = file.slice(nextReadOffset, end).arrayBuffer();
+          nextReadOffset = end;
+        } else {
+          nextBlockPromise = null;
+        }
+
+        const blockBytes = new Uint8Array(blockBuf);
+        let blockOffset = 0;
+
+        while (blockOffset < blockBytes.byteLength) {
+          if (abortController.signal.aborted || dataChannel.readyState !== 'open') {
+            return;
+          }
+
+          if (dataChannel.bufferedAmount >= HIGH_WATER_MARK) {
+            await this.waitForBufferDrain(dataChannel, abortController.signal);
+            if (abortController.signal.aborted || dataChannel.readyState !== 'open') {
+              return;
+            }
+          }
+
+          const sliceLen = Math.min(chunkSize, blockBytes.byteLength - blockOffset);
+          scratchView.setUint32(4, seq >>> 0, false);
+          scratch.set(blockBytes.subarray(blockOffset, blockOffset + sliceLen), CHUNK_HEADER_BYTES);
+
+          const packet =
+            sliceLen === chunkSize
+              ? scratch
+              : scratch.subarray(0, CHUNK_HEADER_BYTES + sliceLen);
+          dataChannel.send(packet);
+
+          blockOffset += sliceLen;
+          pushedBytes += sliceLen;
+          seq += 1;
+
+          const now = performance.now();
+          if (now - rec.lastEmitAt >= PROGRESS_EMIT_INTERVAL_MS) {
+            // Subtract bufferedAmount so UI shows real on-the-wire progress & speed
+            rec.item.transferredBytes = Math.min(
+              file.size,
+              Math.max(rec.item.transferredBytes, pushedBytes - dataChannel.bufferedAmount),
+            );
+            this.updateMetrics(rec, now);
+            rec.lastEmitAt = now;
+            this.emitState();
+          }
+        }
+      }
+
+      if (abortController.signal.aborted || dataChannel.readyState !== 'open') {
+        return;
+      }
+
+      // Flush remaining SCTP buffer while continuing to update live progress
+      await this.waitForFullFlush(dataChannel, rec, pushedBytes, abortController.signal);
+
+      if (abortController.signal.aborted || dataChannel.readyState !== 'open') {
+        return;
+      }
+
+      this.sendControl({
+        type: 'file-complete',
+        transferId: rec.item.id,
+        totalBytes: file.size,
+      });
+
+      // Mark completed if receiver ACK hasn't already marked it
+      if (rec.item.status === 'transferring') {
+        rec.item.progress = 100;
+        rec.item.transferredBytes = file.size;
+        rec.item.status = 'completed';
+        rec.item.speedBytesPerSec = 0;
+        rec.item.etaSeconds = 0;
+        rec.item.completedAt = Date.now();
+        this.callbacks.onStatusAnnouncement(`${rec.item.name} selesai dikirim.`);
+        this.emitState();
+      }
+    } catch (err) {
+      if (abortController.signal.aborted) return;
+      rec.item.status = 'error';
+      rec.item.errorMessage =
+        err instanceof Error ? err.message : 'Gagal mengirim potongan file.';
+      this.sendControl({
+        type: 'file-cancel',
+        transferId: rec.item.id,
+        reason: rec.item.errorMessage,
+      });
+      this.emitState();
+    }
+  }
+
+  private waitForBufferDrain(channel: RTCDataChannel, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      if (signal.aborted || channel.bufferedAmount <= LOW_WATER_MARK) {
+        resolve();
+        return;
+      }
+
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        channel.removeEventListener('bufferedamountlow', onLow);
+        channel.removeEventListener('close', done);
+        signal.removeEventListener('abort', done);
+        window.clearInterval(pollTimer);
+        resolve();
+      };
+
+      const onLow = () => {
+        if (channel.bufferedAmount <= HIGH_WATER_MARK) {
+          done();
+        }
+      };
+
+      channel.addEventListener('bufferedamountlow', onLow);
+      channel.addEventListener('close', done);
+      signal.addEventListener('abort', done);
+
+      // Lightweight backup poll ONLY resolves once buffer actually drops below LOW_WATER_MARK
+      const pollTimer = window.setInterval(() => {
+        if (
+          signal.aborted ||
+          channel.readyState !== 'open' ||
+          channel.bufferedAmount <= LOW_WATER_MARK
+        ) {
+          done();
+        }
+      }, 15);
+    });
+  }
+
+  private waitForFullFlush(
+    channel: RTCDataChannel,
+    rec: OutgoingRecord,
+    pushedBytes: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    return new Promise((resolve) => {
+      if (signal.aborted || channel.readyState !== 'open' || channel.bufferedAmount === 0) {
+        resolve();
+        return;
+      }
+
+      const timer = window.setInterval(() => {
+        if (signal.aborted || channel.readyState !== 'open' || rec.item.status !== 'transferring') {
+          window.clearInterval(timer);
+          resolve();
+          return;
+        }
+
+        const now = performance.now();
+        rec.item.transferredBytes = Math.min(
+          rec.item.size,
+          Math.max(rec.item.transferredBytes, pushedBytes - channel.bufferedAmount),
+        );
+        this.updateMetrics(rec, now);
+        rec.lastEmitAt = now;
+        this.emitState();
+
+        if (channel.bufferedAmount === 0) {
+          window.clearInterval(timer);
+          resolve();
+        }
+      }, 40);
+    });
+  }
+
+  private updateMetrics(
+    rec: {
+      item: FileTransferItem;
+      startedAt: number;
+      lastSampleBytes: number;
+      lastSampleAt: number;
+    },
+    now: number,
+  ): void {
+    const { item } = rec;
+    item.progress =
+      item.size > 0 ? Math.min(100, Math.round((item.transferredBytes / item.size) * 100)) : 100;
+
+    const windowMs = now - rec.lastSampleAt;
+    if (windowMs >= 250) {
+      const deltaBytes = Math.max(0, item.transferredBytes - rec.lastSampleBytes);
+      const instantSpeed = (deltaBytes / windowMs) * 1000;
+      item.speedBytesPerSec =
+        item.speedBytesPerSec > 0
+          ? item.speedBytesPerSec * 0.6 + instantSpeed * 0.4
+          : instantSpeed;
+      rec.lastSampleAt = now;
+      rec.lastSampleBytes = item.transferredBytes;
+    } else if (item.speedBytesPerSec === 0) {
+      const elapsedSec = Math.max(0.05, (now - rec.startedAt) / 1000);
+      item.speedBytesPerSec = item.transferredBytes / elapsedSec;
+    }
+
+    const remaining = Math.max(0, item.size - item.transferredBytes);
+    item.etaSeconds =
+      item.speedBytesPerSec > 0 ? remaining / item.speedBytesPerSec : null;
+  }
+
+  private sendControl(msg: DataChannelControlMessage): void {
+    if (!this.controlChannel || this.controlChannel.readyState !== 'open') return;
+    this.controlChannel.send(JSON.stringify(msg));
+  }
+
+  private emitState(): void {
+    const combined: FileTransferItem[] = [
+      ...Array.from(this.outgoing.values()).map((r) => ({ ...r.item })),
+      ...Array.from(this.incoming.values()).map((r) => ({ ...r.item })),
+    ].sort((a, b) => b.createdAt - a.createdAt);
+
+    this.callbacks.onTransfersChange(combined);
+    this.callbacks.onPendingOffersChange(Array.from(this.pendingOffers.values()));
+  }
+}
