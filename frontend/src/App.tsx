@@ -17,6 +17,7 @@ import {
   PeerConnectionService,
   detectLocalDevice,
   fetchNetworkInfo,
+  hasExternalBackendUrl,
   isVercelWithoutBackend,
 } from './services/connection';
 import { FileTransferManager } from './services/fileTransfer';
@@ -41,6 +42,7 @@ export function App() {
   const [deviceName, setDeviceName] = useState(detected.name);
   const [phase, setPhase] = useState<SessionPhase>('idle');
   const [signalOnline, setSignalOnline] = useState(false);
+  const [hasEverConnectedSignal, setHasEverConnectedSignal] = useState(false);
 
   const [sessionCode, setSessionCode] = useState<string | null>(null);
   const [joinToken, setJoinToken] = useState<string | null>(null);
@@ -103,7 +105,12 @@ export function App() {
 
     const connection = new PeerConnectionService({
       onPhaseChange: setPhase,
-      onSignalSocketChange: setSignalOnline,
+      onSignalSocketChange: (online) => {
+        setSignalOnline(online);
+        if (online) {
+          setHasEverConnectedSignal(true);
+        }
+      },
       onSessionCreated: (info) => {
         setErrorMessage(null);
         setNoticeMessage(null);
@@ -283,17 +290,36 @@ export function App() {
 
           <div
             className="signal-pill"
-            data-online={signalOnline}
+            data-state={
+              signalOnline ? 'online' : !hasEverConnectedSignal && !isVercelWithoutBackend() ? 'connecting' : 'offline'
+            }
             title={
               signalOnline
                 ? 'Server koordinasi sinyal aktif'
-                : 'Server koordinasi belum tersambung'
+                : !hasEverConnectedSignal && !isVercelWithoutBackend()
+                  ? 'Sedang menyambungkan ke server koordinasi'
+                  : 'Server koordinasi belum tersambung'
             }
           >
             <span className="signal-dot" aria-hidden="true" />
-            <span>{signalOnline ? 'Siap' : 'Offline'}</span>
+            <span>
+              {signalOnline
+                ? 'Siap'
+                : !hasEverConnectedSignal && !isVercelWithoutBackend()
+                  ? 'Menghubungkan…'
+                  : 'Offline'}
+            </span>
           </div>
         </header>
+
+        {!signalOnline && hasExternalBackendUrl() && (
+          <div className="banner" data-tone="info" role="status">
+            <span className="banner-text">
+              Menghubungkan ke server koordinasi… Jika server Render baru bangun dari mode hemat,
+              proses ini biasanya memakan 30–50 detik lalu otomatis siap.
+            </span>
+          </div>
+        )}
 
         {errorMessage && (
           <div className="banner" data-tone="error" role="alert">

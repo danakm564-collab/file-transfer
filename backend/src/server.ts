@@ -87,9 +87,11 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-const allowedOrigins = process.env.CORS_ORIGIN
-  ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean)
-  : true;
+const rawCors = process.env.CORS_ORIGIN?.trim();
+const allowedOrigins =
+  rawCors && rawCors !== '*'
+    ? rawCors.split(',').map((o) => o.trim()).filter(Boolean)
+    : true;
 app.use(cors({ origin: allowedOrigins }));
 app.use(express.json({ limit: '16kb' }));
 

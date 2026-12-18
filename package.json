@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "description": "Temporary P2P File Sharing (Laptop <-> HP) menggunakan WebRTC DataChannel dan WebSocket signaling tanpa penyimpanan server.",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "workspaces": [
     "backend",
     "frontend"

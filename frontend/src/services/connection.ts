@@ -142,8 +142,10 @@ export class PeerConnectionService {
   constructor(private readonly callbacks: ConnectionCallbacks) {}
 
   public async init(): Promise<void> {
-    const config = await fetchAppConfig();
-    this.iceServers = config.iceServers;
+    // Fetch ICE config in parallel so Render wake-up doesn't block initial WebSocket connect
+    void fetchAppConfig().then((config) => {
+      this.iceServers = config.iceServers;
+    });
     try {
       await this.ensureSocketConnected();
     } catch {

@@ -271,8 +271,12 @@ body {
   background: var(--ink-muted);
 }
 
-.signal-pill[data-online='true'] .signal-dot {
+.signal-pill[data-state='online'] .signal-dot {
   background: var(--success);
+}
+
+.signal-pill[data-state='connecting'] .signal-dot {
+  background: var(--warn);
 }
 
 /* Main Workspace Surface */
