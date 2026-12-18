@@ -38,10 +38,65 @@ export interface NetworkInfoResponse {
   frontendPort: number;
 }
 
+export interface CloudVaultConfig {
+  enabled: boolean;
+  quotaBytes: number;
+  retentionHours: number;
+}
+
 export interface AppConfigResponse {
   iceServers: IceServerConfig[];
   sessionTtlMs: number;
   maxCodeLength: number;
+  cloudVault: CloudVaultConfig;
+}
+
+// ============================================================================
+// Hybrid Cloud Vault Types (Cloudflare R2 + Neon Postgres, 500 MB / 24h)
+// ============================================================================
+
+export type ShareMode = 'p2p' | 'vault';
+
+export interface VaultFileRecord {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  status: 'uploading' | 'ready';
+  uploadedBy: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface VaultSessionSummary {
+  code: string;
+  deviceName: string;
+  quotaBytes: number;
+  usedBytes: number;
+  remainingBytes: number;
+  createdAt: string;
+  expiresAt: string;
+  files: VaultFileRecord[];
+}
+
+export interface CreateVaultSessionResponse {
+  session: VaultSessionSummary;
+  ownerSecret: string;
+}
+
+export interface PresignUploadResponse {
+  fileId: string;
+  uploadUrl: string;
+  expiresInSeconds: number;
+  usedBytes: number;
+  remainingBytes: number;
+}
+
+export interface PresignDownloadResponse {
+  downloadUrl: string;
+  fileName: string;
+  sizeBytes: number;
+  expiresInSeconds: number;
 }
 
 // ============================================================================

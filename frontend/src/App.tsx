@@ -1,21 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  CloudVaultConfig,
   DeviceInfo,
   FileOfferPayload,
   FileTransferItem,
   PendingPeerRequest,
   SessionPhase,
+  ShareMode,
   TransportRoute,
+  VaultSessionSummary,
 } from '../../shared/types';
 import { DeviceStatus } from './components/DeviceStatus';
 import { FilePicker } from './components/FilePicker';
 import {
   AlertIcon,
   CloseIcon,
+  CloudIcon,
   DeviceKindIcon,
   EditIcon,
   FileIcon,
   ShareLogoIcon,
+  ShieldCheckIcon,
 } from './components/Icons';
 import {
   PairingLeftSheet,
@@ -25,33 +30,68 @@ import {
 import { ReceiveModal } from './components/ReceiveModal';
 import { TransferProgress } from './components/TransferProgress';
 import {
+  VaultDock,
+  VaultLeftSheet,
+  VaultRightSlate,
+  type ActiveVaultUpload,
+} from './components/VaultView';
+import {
   PeerConnectionService,
   detectLocalDevice,
   fetchNetworkInfo,
   hasExternalBackendUrl,
   isVercelWithoutBackend,
 } from './services/connection';
-import { FileTransferManager } from './services/fileTransfer';
+import { FileTransferManager, formatBytes } from './services/fileTransfer';
+import {
+  clearActiveVault,
+  completeVaultUpload,
+  createVaultSession,
+  deleteVaultFile,
+  deleteVaultSession,
+  fetchVaultDownloadUrl,
+  fetchVaultSession,
+  loadActiveVault,
+  requestVaultUpload,
+  saveActiveVault,
+  uploadDirectlyToR2,
+  type DirectUploadHandle,
+} from './services/vaultClient';
 
-function readInitialJoinParams(): { code: string; token?: string } {
+function readInitialUrlParams(): {
+  joinCode: string;
+  joinToken?: string;
+  vaultCode: string;
+} {
   const params = new URLSearchParams(window.location.search);
-  const rawCode = params.get('join') ?? '';
-  const code = rawCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
-  const token = params.get('token') ?? undefined;
+  const rawJoin = params.get('join') ?? '';
+  const joinCode = rawJoin.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  const joinToken = params.get('token') ?? undefined;
 
-  if (code || token) {
+  const rawVault = params.get('vault') ?? '';
+  const vaultCode = rawVault.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+
+  if (joinCode || joinToken || vaultCode) {
     window.history.replaceState({}, document.title, window.location.pathname);
   }
-  return { code, token };
+  return { joinCode, joinToken, vaultCode };
 }
 
 export function App() {
   const detected = useMemo(() => detectLocalDevice(), []);
-  const initialParams = useMemo(() => readInitialJoinParams(), []);
+  const initialParams = useMemo(() => readInitialUrlParams(), []);
+  const savedVault = useMemo(() => loadActiveVault(), []);
+
+  const [shareMode, setShareMode] = useState<ShareMode>(() => {
+    if (initialParams.joinCode.length === 6) return 'p2p';
+    if (initialParams.vaultCode.length === 6 || savedVault) return 'vault';
+    return 'p2p';
+  });
 
   const [deviceName, setDeviceName] = useState(detected.name);
   const [editingDevice, setEditingDevice] = useState(false);
 
+  // P2P State
   const [phase, setPhase] = useState<SessionPhase>('idle');
   const [signalOnline, setSignalOnline] = useState(false);
   const [hasEverConnectedSignal, setHasEverConnectedSignal] = useState(false);
@@ -78,6 +118,21 @@ export function App() {
   const [receiveModalOpen, setReceiveModalOpen] = useState(false);
   const [autoAccept, setAutoAccept] = useState(false);
 
+  // Cloud Vault (Neon Postgres + Cloudflare R2 500 MB / 24h) State
+  const [cloudVaultConfig, setCloudVaultConfig] = useState<CloudVaultConfig>({
+    enabled: false,
+    quotaBytes: 500 * 1024 * 1024,
+    retentionHours: 24,
+  });
+  const [vault, setVault] = useState<VaultSessionSummary | null>(null);
+  const [vaultOwnerSecret, setVaultOwnerSecret] = useState<string | undefined>(
+    savedVault?.ownerSecret,
+  );
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [vaultUploads, setVaultUploads] = useState<ActiveVaultUpload[]>([]);
+  const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
+  const [deletingFileId, setDeletingFileId] = useState<string | null>(null);
+
   const [errorMessage, setErrorMessage] = useState<string | null>(() =>
     isVercelWithoutBackend()
       ? 'Frontend aktif di Vercel, tetapi variabel VITE_BACKEND_URL belum diatur di Project Settings Vercel.'
@@ -88,7 +143,9 @@ export function App() {
 
   const connectionRef = useRef<PeerConnectionService | null>(null);
   const transferRef = useRef<FileTransferManager | null>(null);
+  const uploadHandlesRef = useRef<Map<string, DirectUploadHandle>>(new Map());
   const autoJoinedRef = useRef(false);
+  const restoredVaultRef = useRef(false);
   const prevOfferCountRef = useRef(0);
 
   useEffect(() => {
@@ -195,32 +252,112 @@ export function App() {
     });
     connectionRef.current = connection;
 
-    void connection.init();
+    void connection.init().then((cfg) => {
+      if (cfg?.cloudVault) {
+        setCloudVaultConfig(cfg.cloudVault);
+      }
+    });
+
+    // Keep signaling awake right when mobile browser returns from Gallery / File Picker
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        connection.pokeKeepalive();
+      }
+    };
 
     const handleBeforeUnload = () => {
       connection.dispose();
       transferManager.reset();
     };
+
+    document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('beforeunload', handleBeforeUnload);
       connection.dispose();
       transferManager.reset();
     };
   }, []);
 
+  // Auto-join P2P if opened via ?join=XXXXXX
   useEffect(() => {
-    if (signalOnline && initialParams.code.length === 6 && !autoJoinedRef.current) {
+    if (signalOnline && initialParams.joinCode.length === 6 && !autoJoinedRef.current) {
       autoJoinedRef.current = true;
+      setShareMode('p2p');
       void connectionRef.current?.joinSession(
-        initialParams.code,
+        initialParams.joinCode,
         detected.name,
         detected.kind,
-        initialParams.token,
+        initialParams.joinToken,
       );
     }
-  }, [signalOnline, initialParams.code, initialParams.token, detected.name, detected.kind]);
+  }, [signalOnline, initialParams.joinCode, initialParams.joinToken, detected.name, detected.kind]);
+
+  // Auto-open or restore Cloud Vault (anti-restart recovery after mobile tab reload!)
+  useEffect(() => {
+    if (!cloudVaultConfig.enabled || restoredVaultRef.current) return;
+    if (initialParams.joinCode.length === 6) return;
+
+    const targetCode = initialParams.vaultCode || savedVault?.code || '';
+    if (targetCode.length !== 6) return;
+
+    restoredVaultRef.current = true;
+    setShareMode('vault');
+    setVaultBusy(true);
+    void fetchVaultSession(targetCode)
+      .then((summary) => {
+        setVault(summary);
+        const ownerSecret =
+          savedVault && savedVault.code === summary.code ? savedVault.ownerSecret : undefined;
+        setVaultOwnerSecret(ownerSecret);
+        saveActiveVault({
+          code: summary.code,
+          ownerSecret,
+          expiresAt: summary.expiresAt,
+        });
+      })
+      .catch(() => {
+        clearActiveVault();
+        setVault(null);
+        setVaultOwnerSecret(undefined);
+      })
+      .finally(() => {
+        setVaultBusy(false);
+      });
+  }, [cloudVaultConfig.enabled, initialParams.joinCode, initialParams.vaultCode, savedVault]);
+
+  // Lightweight polling to keep Laptop & HP file lists synced inside an active Cloud Vault
+  useEffect(() => {
+    if (shareMode !== 'vault' || !vault) return;
+
+    const refresh = () => {
+      if (document.visibilityState !== 'visible') return;
+      void fetchVaultSession(vault.code)
+        .then((summary) => {
+          setVault(summary);
+        })
+        .catch(() => {
+          // Session may have been deleted or expired
+          clearActiveVault();
+          setVault(null);
+          setVaultOwnerSecret(undefined);
+          setNoticeMessage('Ruang penyimpanan sementara telah berakhir atau dihapus.');
+        });
+    };
+
+    const timer = window.setInterval(refresh, 6000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [shareMode, vault]);
+
+  // ============================================================================
+  // P2P Handlers
+  // ============================================================================
 
   const handleCreateSession = useCallback(() => {
     setErrorMessage(null);
@@ -287,14 +424,251 @@ export function App() {
     transferRef.current?.setAutoAccept(checked);
   }, []);
 
+  // ============================================================================
+  // Cloud Vault (R2 500 MB / 24h) Handlers
+  // ============================================================================
+
+  const handleCreateVault = useCallback(async () => {
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    setVaultBusy(true);
+    try {
+      const created = await createVaultSession(deviceName.trim() || detected.name);
+      setVault(created.session);
+      setVaultOwnerSecret(created.ownerSecret);
+      saveActiveVault({
+        code: created.session.code,
+        ownerSecret: created.ownerSecret,
+        expiresAt: created.session.expiresAt,
+      });
+      setLiveAnnouncement(`Ruang sementara ${created.session.code} siap digunakan.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Gagal membuat ruang sementara.');
+    } finally {
+      setVaultBusy(false);
+    }
+  }, [deviceName, detected.name]);
+
+  const handleOpenVault = useCallback(async (code: string) => {
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    setVaultBusy(true);
+    try {
+      const summary = await fetchVaultSession(code);
+      setVault(summary);
+      setVaultOwnerSecret(undefined);
+      saveActiveVault({
+        code: summary.code,
+        expiresAt: summary.expiresAt,
+      });
+      setLiveAnnouncement(`Terhubung ke ruang ${summary.code}.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ruang tidak ditemukan.');
+    } finally {
+      setVaultBusy(false);
+    }
+  }, []);
+
+  const handleVaultFilesSelected = useCallback(
+    async (files: File[]) => {
+      if (!vault) return;
+      setErrorMessage(null);
+
+      // Quick client-side precheck against remaining 500 MB quota (server still enforces authoritatively)
+      const totalSelected = files.reduce((sum, f) => sum + f.size, 0);
+      if (totalSelected > vault.remainingBytes) {
+        setErrorMessage(
+          `Total file (${formatBytes(totalSelected)}) melebihi sisa kuota ruang (${formatBytes(
+            vault.remainingBytes,
+          )}). Hapus file lama terlebih dahulu.`,
+        );
+        return;
+      }
+
+      const uploaderName = deviceName.trim() || detected.name;
+
+      for (const file of files) {
+        const localId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        setVaultUploads((prev) => [
+          {
+            localId,
+            name: file.name,
+            size: file.size,
+            loadedBytes: 0,
+            progress: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            status: 'reserving',
+          },
+          ...prev,
+        ]);
+
+        let reservedFileId: string | undefined;
+        try {
+          const presigned = await requestVaultUpload(vault.code, {
+            fileName: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            sizeBytes: file.size,
+            uploadedBy: uploaderName,
+          });
+          reservedFileId = presigned.fileId;
+
+          setVaultUploads((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? { ...item, fileId: presigned.fileId, status: 'uploading' }
+                : item,
+            ),
+          );
+
+          const handle = uploadDirectlyToR2(presigned.uploadUrl, file, (info) => {
+            setVaultUploads((prev) =>
+              prev.map((item) =>
+                item.localId === localId
+                  ? {
+                      ...item,
+                      loadedBytes: info.loadedBytes,
+                      progress: info.progress,
+                      speedBytesPerSec: info.speedBytesPerSec,
+                      etaSeconds: info.etaSeconds,
+                    }
+                  : item,
+              ),
+            );
+          });
+          uploadHandlesRef.current.set(localId, handle);
+
+          await handle.promise;
+          uploadHandlesRef.current.delete(localId);
+
+          setVaultUploads((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? { ...item, progress: 100, loadedBytes: file.size, status: 'verifying' }
+                : item,
+            ),
+          );
+
+          const refreshed = await completeVaultUpload(vault.code, presigned.fileId);
+          setVault(refreshed);
+          setVaultUploads((prev) => prev.filter((item) => item.localId !== localId));
+          setLiveAnnouncement(`${file.name} berhasil disimpan sementara di Cloudflare R2.`);
+        } catch (err) {
+          uploadHandlesRef.current.delete(localId);
+          const isAbort = err instanceof Error && err.message === 'ABORTED';
+
+          if (reservedFileId) {
+            void deleteVaultFile(vault.code, reservedFileId)
+              .then(setVault)
+              .catch(() => undefined);
+          }
+
+          if (isAbort) {
+            setVaultUploads((prev) => prev.filter((item) => item.localId !== localId));
+          } else {
+            const msg = err instanceof Error ? err.message : 'Gagal mengunggah file.';
+            setVaultUploads((prev) =>
+              prev.map((item) =>
+                item.localId === localId
+                  ? { ...item, status: 'error', errorMessage: msg }
+                  : item,
+              ),
+            );
+          }
+        }
+      }
+    },
+    [vault, deviceName, detected.name],
+  );
+
+  const handleCancelVaultUpload = useCallback((localId: string) => {
+    const handle = uploadHandlesRef.current.get(localId);
+    if (handle) {
+      handle.abort();
+    } else {
+      setVaultUploads((prev) => prev.filter((item) => item.localId !== localId));
+    }
+  }, []);
+
+  const handleDismissVaultUpload = useCallback((localId: string) => {
+    setVaultUploads((prev) => prev.filter((item) => item.localId !== localId));
+  }, []);
+
+  const handleVaultDownload = useCallback(
+    async (fileId: string) => {
+      if (!vault) return;
+      setDownloadingFileId(fileId);
+      setErrorMessage(null);
+      try {
+        const res = await fetchVaultDownloadUrl(vault.code, fileId);
+        const a = document.createElement('a');
+        a.href = res.downloadUrl;
+        a.download = res.fileName;
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Gagal menyiapkan tautan unduhan.');
+      } finally {
+        setDownloadingFileId(null);
+      }
+    },
+    [vault],
+  );
+
+  const handleVaultDeleteFile = useCallback(
+    async (fileId: string) => {
+      if (!vault) return;
+      setDeletingFileId(fileId);
+      setErrorMessage(null);
+      try {
+        const refreshed = await deleteVaultFile(vault.code, fileId);
+        setVault(refreshed);
+        setLiveAnnouncement('File dihapus dan kuota ruang telah dikembalikan.');
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Gagal menghapus file.');
+      } finally {
+        setDeletingFileId(null);
+      }
+    },
+    [vault],
+  );
+
+  const handleLeaveOrDeleteVault = useCallback(async () => {
+    if (!vault) return;
+    // Abort any running uploads first
+    for (const handle of uploadHandlesRef.current.values()) {
+      handle.abort();
+    }
+    uploadHandlesRef.current.clear();
+    setVaultUploads([]);
+
+    if (vaultOwnerSecret) {
+      try {
+        await deleteVaultSession(vault.code, vaultOwnerSecret);
+        setNoticeMessage('Ruang sementara dan seluruh filenya di Cloudflare R2 telah dihapus.');
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Gagal menghapus ruang.');
+        return;
+      }
+    } else {
+      setNoticeMessage('Anda keluar dari ruang sementara. File tetap tersimpan hingga 24 jam.');
+    }
+
+    clearActiveVault();
+    setVault(null);
+    setVaultOwnerSecret(undefined);
+  }, [vault, vaultOwnerSecret]);
+
   const pairing = usePairingState({
     phase,
     sessionCode,
     joinToken,
     expiresAt,
     lanUrls,
-    initialJoinCode: initialParams.code,
-    initialJoinToken: initialParams.token,
+    initialJoinCode: initialParams.joinCode,
+    initialJoinToken: initialParams.joinToken,
     onJoinSession: handleJoinSession,
   });
 
@@ -304,8 +678,42 @@ export function App() {
       ? 'connecting'
       : 'offline';
 
+  const modeSwitch = (
+    <div className="mode-switch" role="tablist" aria-label="Pilih mode transfer">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={shareMode === 'p2p'}
+        className="mode-switch-btn"
+        onClick={() => {
+          setErrorMessage(null);
+          setShareMode('p2p');
+        }}
+      >
+        <ShieldCheckIcon size={14} />
+        P2P 4 Jalur
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={shareMode === 'vault'}
+        className="mode-switch-btn"
+        onClick={() => {
+          setErrorMessage(null);
+          setShareMode('vault');
+        }}
+      >
+        <CloudIcon size={14} />
+        Cloud 24 Jam
+      </button>
+    </div>
+  );
+
+  const effectiveOrbPhase: SessionPhase =
+    shareMode === 'vault' ? (vault ? 'connected' : 'idle') : phase;
+
   return (
-    <div className="app-shell" data-phase={phase}>
+    <div className="app-shell" data-phase={effectiveOrbPhase}>
       <div className="optical-stage" aria-hidden="true">
         <div className="optical-halo" />
         <div className="solar-orb" />
@@ -407,100 +815,140 @@ export function App() {
           </div>
         )}
 
-        <main className="split-deck">
-          <div className="deck-left">
-            {phase === 'connected' ? (
-              <div className="glass-card">
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-                  <div className="peer-summary-row">
-                    <div className="peer-summary-icon">
-                      <DeviceKindIcon kind={peer?.kind ?? 'phone'} size={22} />
-                    </div>
-                    <div style={{ minWidth: 0 }}>
-                      <h2 className="section-heading">{peer?.name ?? 'Perangkat Lawan'}</h2>
-                      <p className="quiet-copy tabular">
-                        {verificationCode ? `Terverifikasi · ID ${verificationCode}` : 'Jalur P2P siap dipakai'}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                <label className="toggle-pill">
-                  <span>Terima file otomatis</span>
-                  <input
-                    type="checkbox"
-                    checked={autoAccept}
-                    onChange={(e) => handleToggleAutoAccept(e.target.checked)}
-                  />
-                </label>
-              </div>
-            ) : (
-              <PairingLeftSheet
-                phase={phase}
-                signalOnline={signalOnline}
-                pendingRequest={pendingRequest}
-                guestPendingInfo={guestPendingInfo}
-                pairing={pairing}
-                onCreateSession={handleCreateSession}
-                onApprovePeer={handleApprovePeer}
-                onRejectPeer={handleRejectPeer}
-                onCancelPending={handleEndSession}
+        {shareMode === 'vault' ? (
+          <main className="split-deck">
+            <div className="deck-left">
+              <VaultLeftSheet
+                modeSwitch={modeSwitch}
+                config={cloudVaultConfig}
+                vault={vault}
+                busy={vaultBusy}
+                lanUrls={lanUrls}
+                initialVaultCode={initialParams.vaultCode}
+                onCreateVault={handleCreateVault}
+                onOpenVault={handleOpenVault}
               />
-            )}
 
-            <DeviceStatus
-              phase={phase}
-              peer={peer}
-              sessionCode={sessionCode}
-              verificationCode={verificationCode}
-              transportRoute={transportRoute}
-              activeLanes={activeLanes}
-              onEndSession={handleEndSession}
+              <VaultDock
+                config={cloudVaultConfig}
+                vault={vault}
+                isOwner={Boolean(vaultOwnerSecret)}
+                onLeaveOrDelete={handleLeaveOrDeleteVault}
+              />
+            </div>
+
+            <VaultRightSlate
+              config={cloudVaultConfig}
+              vault={vault}
+              uploads={vaultUploads}
+              downloadingId={downloadingFileId}
+              deletingId={deletingFileId}
+              onFilesSelected={handleVaultFilesSelected}
+              onCancelUpload={handleCancelVaultUpload}
+              onDismissUpload={handleDismissVaultUpload}
+              onDownloadFile={handleVaultDownload}
+              onDeleteFile={handleVaultDeleteFile}
             />
-          </div>
-
-          {phase === 'connected' ? (
-            <section
-              className="porcelain-slate"
-              data-mobile-first="true"
-              aria-label="Area kirim dan terima file"
-            >
-              {pendingOffers.length > 0 && !receiveModalOpen && (
-                <div className="pending-offers-bar">
-                  <div className="pending-offers-label">
-                    <FileIcon size={18} />
-                    <span>
-                      <strong>{pendingOffers.length} file masuk</strong> menunggu persetujuan
-                    </span>
+          </main>
+        ) : (
+          <main className="split-deck">
+            <div className="deck-left">
+              {phase === 'connected' ? (
+                <div className="glass-card">
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                    <div className="peer-summary-row">
+                      <div className="peer-summary-icon">
+                        <DeviceKindIcon kind={peer?.kind ?? 'phone'} size={22} />
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <h2 className="section-heading">{peer?.name ?? 'Perangkat Lawan'}</h2>
+                        <p className="quiet-copy tabular">
+                          {verificationCode
+                            ? `Terverifikasi · ID ${verificationCode}`
+                            : 'Jalur P2P siap dipakai'}
+                        </p>
+                      </div>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn obsidian-btn btn-sm"
-                    onClick={() => setReceiveModalOpen(true)}
-                  >
-                    Tinjau
-                  </button>
+
+                  <label className="toggle-pill">
+                    <span>Terima file otomatis</span>
+                    <input
+                      type="checkbox"
+                      checked={autoAccept}
+                      onChange={(e) => handleToggleAutoAccept(e.target.checked)}
+                    />
+                  </label>
                 </div>
+              ) : (
+                <PairingLeftSheet
+                  modeSwitch={modeSwitch}
+                  phase={phase}
+                  signalOnline={signalOnline}
+                  pendingRequest={pendingRequest}
+                  guestPendingInfo={guestPendingInfo}
+                  pairing={pairing}
+                  onCreateSession={handleCreateSession}
+                  onApprovePeer={handleApprovePeer}
+                  onRejectPeer={handleRejectPeer}
+                  onCancelPending={handleEndSession}
+                />
               )}
 
-              <FilePicker onFilesSelected={handleFilesSelected} />
-
-              <TransferProgress
-                items={transfers}
-                onCancel={handleCancelTransfer}
-                onDownload={handleDownloadFile}
-                onRemove={handleRemoveTransfer}
+              <DeviceStatus
+                phase={phase}
+                peer={peer}
+                sessionCode={sessionCode}
+                verificationCode={verificationCode}
+                transportRoute={transportRoute}
+                activeLanes={activeLanes}
+                onEndSession={handleEndSession}
               />
-            </section>
-          ) : (
-            <PairingRightSlate
-              phase={phase}
-              sessionCode={sessionCode}
-              hasPendingApproval={Boolean(pendingRequest)}
-              pairing={pairing}
-            />
-          )}
-        </main>
+            </div>
+
+            {phase === 'connected' ? (
+              <section
+                className="porcelain-slate"
+                data-mobile-first="true"
+                aria-label="Area kirim dan terima file"
+              >
+                {pendingOffers.length > 0 && !receiveModalOpen && (
+                  <div className="pending-offers-bar">
+                    <div className="pending-offers-label">
+                      <FileIcon size={18} />
+                      <span>
+                        <strong>{pendingOffers.length} file masuk</strong> menunggu persetujuan
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn obsidian-btn btn-sm"
+                      onClick={() => setReceiveModalOpen(true)}
+                    >
+                      Tinjau
+                    </button>
+                  </div>
+                )}
+
+                <FilePicker onFilesSelected={handleFilesSelected} />
+
+                <TransferProgress
+                  items={transfers}
+                  onCancel={handleCancelTransfer}
+                  onDownload={handleDownloadFile}
+                  onRemove={handleRemoveTransfer}
+                />
+              </section>
+            ) : (
+              <PairingRightSlate
+                phase={phase}
+                sessionCode={sessionCode}
+                hasPendingApproval={Boolean(pendingRequest)}
+                pairing={pairing}
+              />
+            )}
+          </main>
+        )}
       </div>
 
       <ReceiveModal

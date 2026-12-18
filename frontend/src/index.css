@@ -619,6 +619,114 @@ button.device-chip:hover {
   margin: 0;
 }
 
+/* Hybrid Mode Switcher (P2P 4 Jalur vs Cloud 24 Jam) */
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  background: rgb(22 21 20 / 0.06);
+  border: 1px solid rgb(255 255 255 / 0.72);
+}
+
+.mode-switch-btn {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--color-ink-muted);
+  font-family: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
+  white-space: nowrap;
+}
+
+.mode-switch-btn[aria-selected='true'] {
+  background: var(--color-porcelain-solid);
+  color: var(--color-ink);
+  box-shadow: 0 4px 12px rgb(38 26 14 / 0.08);
+}
+
+.vault-code-compact {
+  font-family: var(--font-mono);
+  font-size: 2rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  line-height: 1.05;
+  color: var(--color-ink);
+  user-select: all;
+}
+
+.qr-frame-compact {
+  padding: 8px;
+  background: #ffffff;
+  border-radius: 14px;
+  border: 1px solid var(--color-hairline);
+  box-shadow: 0 8px 20px rgb(28 20 12 / 0.06);
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.qr-frame-compact img {
+  display: block;
+  width: 92px;
+  height: 92px;
+}
+
+.quota-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: rgb(255 255 255 / 0.78);
+  border: 1px solid var(--color-hairline);
+}
+
+.quota-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--color-ink-muted);
+}
+
+.vault-config-note {
+  margin: 0;
+  padding: 11px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--color-warn-soft);
+  color: var(--color-warn);
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+
+.vault-config-note code {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+}
+
+.vault-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 18px;
+  border-radius: var(--radius-md);
+  background: var(--color-sand-soft);
+  color: var(--color-ink-muted);
+  font-size: 0.84rem;
+}
+
 /* ============================================================================
    Buttons & Pill Inputs
    ============================================================================ */

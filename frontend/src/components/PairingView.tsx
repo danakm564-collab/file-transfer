@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import QRCode from 'qrcode';
 import type {
   DeviceInfo,
@@ -170,6 +170,7 @@ export function usePairingState(params: {
 }
 
 interface PairingLeftProps {
+  modeSwitch?: ReactNode;
   phase: SessionPhase;
   signalOnline: boolean;
   pendingRequest: PendingPeerRequest | null;
@@ -186,6 +187,7 @@ interface PairingLeftProps {
 }
 
 export function PairingLeftSheet({
+  modeSwitch,
   phase,
   signalOnline,
   pendingRequest,
@@ -349,7 +351,8 @@ export function PairingLeftSheet({
 
   return (
     <div className="glass-card">
-      <div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+        {modeSwitch}
         <h2 className="hero-display">
           Kirim cepat
           <span className="hero-display-muted">antar perangkat</span>

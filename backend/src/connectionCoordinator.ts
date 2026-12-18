@@ -12,11 +12,12 @@ interface ManagedPeer {
   id: string;
   ws: WebSocket;
   clientKey: string;
-  isAlive: boolean;
+  missedPongs: number;
 }
 
 const VALID_DEVICE_KINDS = new Set<DeviceKind>(['laptop', 'phone', 'tablet', 'unknown']);
 const MAX_SIGNAL_BYTES = 64 * 1024; // 64 KiB max for SDP / ICE JSON frames
+const MAX_MISSED_PONGS = 3; // Allow ~90-120s tolerance while mobile users pick files in gallery
 
 export class ConnectionCoordinator {
   private readonly peers = new Map<string, ManagedPeer>();
@@ -49,14 +50,14 @@ export class ConnectionCoordinator {
     }, 30_000);
     this.cleanupInterval.unref();
 
-    // Heartbeat: detect dropped mobile Wi-Fi/cellular connections
+    // Heartbeat: detect genuinely dead connections while tolerating mobile gallery backgrounding
     this.heartbeatInterval = setInterval(() => {
       for (const peer of this.peers.values()) {
-        if (!peer.isAlive) {
+        if (peer.missedPongs >= MAX_MISSED_PONGS) {
           peer.ws.terminate();
           continue;
         }
-        peer.isAlive = false;
+        peer.missedPongs += 1;
         if (peer.ws.readyState === WebSocket.OPEN) {
           peer.ws.ping();
         }
@@ -78,17 +79,17 @@ export class ConnectionCoordinator {
       id: peerId,
       ws,
       clientKey,
-      isAlive: true,
+      missedPongs: 0,
     };
 
     this.peers.set(peerId, peer);
 
     ws.on('pong', () => {
-      peer.isAlive = true;
+      peer.missedPongs = 0;
     });
 
     ws.on('message', (data, isBinary) => {
-      peer.isAlive = true;
+      peer.missedPongs = 0;
 
       if (isBinary) {
         this.send(ws, {

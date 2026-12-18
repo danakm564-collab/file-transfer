@@ -96,7 +96,7 @@ export function isVercelWithoutBackend(): boolean {
   return window.location.hostname.endsWith('.vercel.app') && !hasExternalBackendUrl();
 }
 
-function buildApiUrl(pathname: string): string {
+export function buildApiUrl(pathname: string): string {
   return BACKEND_HTTP_BASE ? `${BACKEND_HTTP_BASE}${pathname}` : pathname;
 }
 
@@ -115,6 +115,11 @@ export async function fetchAppConfig(): Promise<AppConfigResponse> {
     ],
     sessionTtlMs: 15 * 60 * 1000,
     maxCodeLength: 6,
+    cloudVault: {
+      enabled: false,
+      quotaBytes: 500 * 1024 * 1024,
+      retentionHours: 24,
+    },
   };
 }
 
@@ -148,14 +153,24 @@ export class PeerConnectionService {
 
   constructor(private readonly callbacks: ConnectionCallbacks) {}
 
-  public async init(): Promise<void> {
-    void fetchAppConfig().then((config) => {
+  public async init(): Promise<AppConfigResponse> {
+    const configPromise = fetchAppConfig().then((config) => {
       this.iceServers = config.iceServers;
+      return config;
     });
     try {
       await this.ensureSocketConnected();
     } catch {
       this.scheduleReconnect();
+    }
+    return configPromise;
+  }
+
+  public pokeKeepalive(): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.sendSignal({ type: 'ping' });
+    } else if (!this.disposed) {
+      void this.ensureSocketConnected().catch(() => this.scheduleReconnect());
     }
   }
 

@@ -73,6 +73,43 @@ Pada mode produksi, backend melayani build frontend sekaligus endpoint `/api` da
    - Klik **Deploy** (atau **Redeploy** setelah mengisi variabel).
    - Opsional: set `CORS_ORIGIN=https://nama-app-anda.vercel.app` pada backend.
 
+### Mengaktifkan Mode Hybrid: Cloud Sementara 24 Jam (Neon Postgres + Cloudflare R2 — 500 MB/ruang)
+
+Selain mode **P2P 4 Jalur Langsung**, aplikasi ini mendukung mode **Cloud 24 Jam** agar file tahan *refresh* / *tab reload* di HP dan dapat diunduh ulang kapan saja dalam 24 jam (batas ketat **500 MB per ruang**, otomatis hapus setelah 24 jam).
+
+1. **Siapkan Database Neon Postgres (Gratis):**
+   - Buat project di https://console.neon.tech.
+   - Salin **Pooled connection string** (`-pooler`) untuk `DATABASE_URL`, dan **Direct connection string** (tanpa `-pooler`) untuk `DATABASE_URL_UNPOOLED`.
+   - Schema tabel (`backend/src/db/schema.sql`) otomatis diterapkan saat server menyala (atau manual via `npm run db:migrate --workspace=backend`).
+2. **Siapkan Bucket Cloudflare R2 (Gratis 10 GB + \$0 Egress):**
+   - Di Cloudflare Dashboard → **R2 Object Storage** → buat bucket baru (mis. `private-share-temp`).
+   - Buka **Settings → CORS Policy** pada bucket lalu tempelkan aturan berikut (ganti domain dengan URL Vercel Anda):
+     ```json
+     [
+       {
+         "AllowedOrigins": [
+           "https://nama-app-anda.vercel.app",
+           "http://localhost:5173"
+         ],
+         "AllowedMethods": ["PUT", "GET", "HEAD"],
+         "AllowedHeaders": ["Content-Type"],
+         "ExposeHeaders": ["ETag"],
+         "MaxAgeSeconds": 3600
+       }
+     ]
+     ```
+   - Buka **Settings → Object Lifecycle Rules** → tambahkan aturan **Delete uploaded objects after 1 day** sebagai jaring pengaman otomatis 24 jam.
+   - Buka **R2 → Manage R2 API Tokens → Create API Token** (izin *Object Read & Write* untuk bucket tersebut) lalu salin `Access Key ID`, `Secret Access Key`, dan `Account ID`.
+3. **Tambahkan Environment Variables di Render (Backend Service):**
+   - `DATABASE_URL` *(pooled Neon)*
+   - `DATABASE_URL_UNPOOLED` *(direct Neon)*
+   - `R2_ACCOUNT_ID`
+   - `R2_ACCESS_KEY_ID`
+   - `R2_SECRET_ACCESS_KEY`
+   - `R2_BUCKET_NAME`
+   - Opsional: `VAULT_QUOTA_MB=500`, `VAULT_RETENTION_HOURS=24`
+   *(Lihat contoh lengkap di [backend/.env.example](./backend/.env.example).)*
+
 ### Konfigurasi Relay (TURN) Opsional
 
 Jika perangkat berada di jaringan berbeda dengan NAT/firewall ketat sehingga P2P langsung tidak tersedia, Anda dapat menambahkan relay TURN (tanpa menyimpan file) melalui environment variable:

@@ -1,0 +1,491 @@
+import crypto from 'node:crypto';
+import type {
+  CreateVaultSessionResponse,
+  PresignDownloadResponse,
+  PresignUploadResponse,
+  VaultFileRecord,
+  VaultSessionSummary,
+} from '../../shared/types.js';
+import type { ObjectStorageClient } from './r2Storage.js';
+
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const CODE_LENGTH = 6;
+const STALE_UPLOAD_MS = 25 * 60 * 1000; // Reclaim abandoned uploads after 25 minutes
+const UPLOAD_URL_EXPIRES_SEC = 15 * 60; // 15 minutes to complete upload
+const DOWNLOAD_URL_EXPIRES_SEC = 5 * 60; // 5 minutes per download link
+
+export const DEFAULT_VAULT_QUOTA_BYTES = 500 * 1024 * 1024; // 500 MiB per session
+export const DEFAULT_VAULT_RETENTION_HOURS = 24;
+
+export interface StoredVaultSession {
+  id: string;
+  code: string;
+  ownerSecretHash: string;
+  deviceName: string;
+  quotaBytes: number;
+  usedBytes: number;
+  createdAt: Date;
+  expiresAt: Date;
+}
+
+export interface StoredVaultFile {
+  id: string;
+  sessionId: string;
+  objectKey: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  status: 'uploading' | 'ready';
+  uploadedBy: string;
+  createdAt: Date;
+  expiresAt: Date;
+}
+
+export interface ReserveUploadResult {
+  file: StoredVaultFile;
+  usedBytes: number;
+  quotaBytes: number;
+  reclaimedObjectKeys: string[];
+}
+
+export interface VaultRepository {
+  createSession(params: {
+    id: string;
+    code: string;
+    ownerSecretHash: string;
+    deviceName: string;
+    quotaBytes: number;
+    expiresAt: Date;
+  }): Promise<StoredVaultSession>;
+  findSessionWithFilesByCode(code: string): Promise<{
+    session: StoredVaultSession;
+    files: StoredVaultFile[];
+  } | null>;
+  reserveFileUpload(params: {
+    code: string;
+    fileId: string;
+    objectKey: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    uploadedBy: string;
+    staleBefore: Date;
+    now: Date;
+  }): Promise<
+    | { ok: true; data: ReserveUploadResult }
+    | {
+        ok: false;
+        reason: 'NOT_FOUND' | 'EXPIRED' | 'QUOTA_EXCEEDED';
+        remainingBytes?: number;
+        quotaBytes?: number;
+      }
+  >;
+  markFileReady(params: {
+    code: string;
+    fileId: string;
+    verifiedSizeBytes: number;
+  }): Promise<StoredVaultFile | null>;
+  findFileByCodeAndId(code: string, fileId: string): Promise<{
+    session: StoredVaultSession;
+    file: StoredVaultFile;
+  } | null>;
+  deleteFile(code: string, fileId: string): Promise<{
+    deletedObjectKey: string;
+    sessionId: string;
+  } | null>;
+  deleteSessionById(sessionId: string): Promise<string[]>;
+  purgeExpired(now: Date, staleUploadBefore: Date): Promise<{
+    deletedObjectKeys: string[];
+    expiredSessionCount: number;
+    reclaimedUploadCount: number;
+  }>;
+}
+
+export class VaultServiceError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    public readonly code:
+      | 'INVALID_INPUT'
+      | 'SESSION_NOT_FOUND'
+      | 'SESSION_EXPIRED'
+      | 'QUOTA_EXCEEDED'
+      | 'FILE_NOT_FOUND'
+      | 'UPLOAD_INCOMPLETE'
+      | 'UNAUTHORIZED',
+    message: string,
+    public readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+  }
+}
+
+export function normalizeVaultCode(raw: string): string {
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, CODE_LENGTH);
+}
+
+export function sanitizeVaultFileName(raw: string): string {
+  const cleaned = raw
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .replace(/[\\/]+/g, '_')
+    .trim();
+  return cleaned.slice(0, 220) || 'file-tanpa-nama';
+}
+
+export function sanitizeDeviceLabel(raw?: string): string {
+  const cleaned = (raw ?? '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 48);
+  return cleaned || 'Perangkat';
+}
+
+export function hashSecret(secret: string): string {
+  return crypto.createHash('sha256').update(secret).digest('hex');
+}
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export interface VaultServiceOptions {
+  quotaBytes?: number;
+  retentionHours?: number;
+}
+
+export class VaultService {
+  public readonly quotaBytes: number;
+  public readonly retentionHours: number;
+
+  constructor(
+    private readonly repo: VaultRepository,
+    private readonly storage: ObjectStorageClient,
+    options: VaultServiceOptions = {},
+  ) {
+    this.quotaBytes = options.quotaBytes ?? DEFAULT_VAULT_QUOTA_BYTES;
+    this.retentionHours = options.retentionHours ?? DEFAULT_VAULT_RETENTION_HOURS;
+  }
+
+  public async createSession(deviceName?: string, now = new Date()): Promise<CreateVaultSessionResponse> {
+    const ownerSecret = crypto.randomBytes(24).toString('hex');
+    const ownerSecretHash = hashSecret(ownerSecret);
+    const expiresAt = new Date(now.getTime() + this.retentionHours * 60 * 60 * 1000);
+    const safeName = sanitizeDeviceLabel(deviceName);
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const id = crypto.randomUUID();
+      const code = this.generateCode();
+      try {
+        const session = await this.repo.createSession({
+          id,
+          code,
+          ownerSecretHash,
+          deviceName: safeName,
+          quotaBytes: this.quotaBytes,
+          expiresAt,
+        });
+        return {
+          session: this.toSummary(session, []),
+          ownerSecret,
+        };
+      } catch (err: unknown) {
+        // Retry on Postgres unique code collision (23505)
+        if ((err as { code?: string })?.code === '23505') {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new Error('Gagal membuat kode ruang penyimpanan unik.');
+  }
+
+  public async getSession(rawCode: string, now = new Date()): Promise<VaultSessionSummary> {
+    const code = normalizeVaultCode(rawCode);
+    if (code.length < CODE_LENGTH) {
+      throw new VaultServiceError(400, 'INVALID_INPUT', 'Kode ruang harus terdiri dari 6 karakter.');
+    }
+
+    const found = await this.repo.findSessionWithFilesByCode(code);
+    if (!found) {
+      throw new VaultServiceError(404, 'SESSION_NOT_FOUND', 'Ruang penyimpanan tidak ditemukan atau sudah dihapus.');
+    }
+
+    if (found.session.expiresAt.getTime() <= now.getTime()) {
+      const keys = await this.repo.deleteSessionById(found.session.id);
+      await this.safeDeleteObjects(keys);
+      throw new VaultServiceError(410, 'SESSION_EXPIRED', 'Ruang penyimpanan sudah melewati batas 24 jam dan otomatis dihapus.');
+    }
+
+    const readyFiles = found.files.filter((f) => f.status === 'ready');
+    return this.toSummary(found.session, readyFiles);
+  }
+
+  public async requestUpload(
+    rawCode: string,
+    input: {
+      fileName: string;
+      mimeType?: string;
+      sizeBytes: number;
+      uploadedBy?: string;
+    },
+    now = new Date(),
+  ): Promise<PresignUploadResponse> {
+    const code = normalizeVaultCode(rawCode);
+    if (code.length < CODE_LENGTH) {
+      throw new VaultServiceError(400, 'INVALID_INPUT', 'Kode ruang tidak valid.');
+    }
+
+    const sizeBytes = Math.floor(Number(input.sizeBytes));
+    if (!Number.isFinite(sizeBytes) || sizeBytes < 0) {
+      throw new VaultServiceError(400, 'INVALID_INPUT', 'Ukuran file tidak valid.');
+    }
+
+    if (sizeBytes > this.quotaBytes) {
+      throw new VaultServiceError(
+        413,
+        'QUOTA_EXCEEDED',
+        `Ukuran file (${formatMb(sizeBytes)}) melebihi batas kuota ruang ${formatMb(this.quotaBytes)}.`,
+        { quotaBytes: this.quotaBytes, remainingBytes: this.quotaBytes },
+      );
+    }
+
+    const fileId = crypto.randomUUID();
+    const safeName = sanitizeVaultFileName(input.fileName);
+    const mimeType =
+      typeof input.mimeType === 'string' && input.mimeType.trim().length > 0
+        ? input.mimeType.trim().slice(0, 150)
+        : 'application/octet-stream';
+    const uploadedBy = sanitizeDeviceLabel(input.uploadedBy);
+    const objectKey = `vault/${code}/${fileId}/${safeName}`;
+    const staleBefore = new Date(now.getTime() - STALE_UPLOAD_MS);
+
+    const reserved = await this.repo.reserveFileUpload({
+      code,
+      fileId,
+      objectKey,
+      fileName: safeName,
+      mimeType,
+      sizeBytes,
+      uploadedBy,
+      staleBefore,
+      now,
+    });
+
+    if (!reserved.ok) {
+      if (reserved.reason === 'NOT_FOUND') {
+        throw new VaultServiceError(404, 'SESSION_NOT_FOUND', 'Ruang penyimpanan tidak ditemukan.');
+      }
+      if (reserved.reason === 'EXPIRED') {
+        throw new VaultServiceError(410, 'SESSION_EXPIRED', 'Ruang penyimpanan sudah kedaluwarsa (24 jam).');
+      }
+      const remaining = reserved.remainingBytes ?? 0;
+      throw new VaultServiceError(
+        413,
+        'QUOTA_EXCEEDED',
+        `Kuota 500 MB tidak cukup. Sisa ruang tersedia: ${formatMb(remaining)}.`,
+        {
+          quotaBytes: reserved.quotaBytes ?? this.quotaBytes,
+          remainingBytes: remaining,
+        },
+      );
+    }
+
+    // Best-effort cleanup of stale abandoned objects in R2
+    if (reserved.data.reclaimedObjectKeys.length > 0) {
+      void this.safeDeleteObjects(reserved.data.reclaimedObjectKeys);
+    }
+
+    const uploadUrl = await this.storage.createPresignedUploadUrl({
+      objectKey,
+      contentType: mimeType,
+      contentLength: sizeBytes,
+      expiresInSeconds: UPLOAD_URL_EXPIRES_SEC,
+    });
+
+    return {
+      fileId,
+      uploadUrl,
+      expiresInSeconds: UPLOAD_URL_EXPIRES_SEC,
+      usedBytes: reserved.data.usedBytes,
+      remainingBytes: Math.max(0, reserved.data.quotaBytes - reserved.data.usedBytes),
+    };
+  }
+
+  public async completeUpload(
+    rawCode: string,
+    fileId: string,
+    now = new Date(),
+  ): Promise<VaultSessionSummary> {
+    const code = normalizeVaultCode(rawCode);
+    const found = await this.repo.findFileByCodeAndId(code, fileId);
+    if (!found) {
+      throw new VaultServiceError(404, 'FILE_NOT_FOUND', 'Data upload tidak ditemukan.');
+    }
+
+    if (found.session.expiresAt.getTime() <= now.getTime()) {
+      const keys = await this.repo.deleteSessionById(found.session.id);
+      await this.safeDeleteObjects(keys);
+      throw new VaultServiceError(410, 'SESSION_EXPIRED', 'Ruang penyimpanan sudah kedaluwarsa.');
+    }
+
+    // Verify object actually landed in Cloudflare R2 and matches reserved byte size
+    const head = await this.storage.headObject(found.file.objectKey);
+    if (!head.exists) {
+      await this.repo.deleteFile(code, fileId);
+      throw new VaultServiceError(
+        400,
+        'UPLOAD_INCOMPLETE',
+        'File belum selesai terunggah ke Cloudflare R2.',
+      );
+    }
+
+    if (head.contentLength > found.file.sizeBytes) {
+      // Defensive guard: reject tampered larger payload
+      await this.safeDeleteObjects([found.file.objectKey]);
+      await this.repo.deleteFile(code, fileId);
+      throw new VaultServiceError(
+        413,
+        'QUOTA_EXCEEDED',
+        'Ukuran file yang diunggah melebihi ukuran yang dipesan.',
+      );
+    }
+
+    await this.repo.markFileReady({
+      code,
+      fileId,
+      verifiedSizeBytes: head.contentLength,
+    });
+
+    return this.getSession(code, now);
+  }
+
+  public async getDownloadUrl(
+    rawCode: string,
+    fileId: string,
+    now = new Date(),
+  ): Promise<PresignDownloadResponse> {
+    const code = normalizeVaultCode(rawCode);
+    const found = await this.repo.findFileByCodeAndId(code, fileId);
+    if (!found || found.file.status !== 'ready') {
+      throw new VaultServiceError(404, 'FILE_NOT_FOUND', 'File tidak ditemukan atau belum selesai diunggah.');
+    }
+
+    if (found.session.expiresAt.getTime() <= now.getTime()) {
+      const keys = await this.repo.deleteSessionById(found.session.id);
+      await this.safeDeleteObjects(keys);
+      throw new VaultServiceError(410, 'SESSION_EXPIRED', 'Ruang penyimpanan sudah kedaluwarsa.');
+    }
+
+    const downloadUrl = await this.storage.createPresignedDownloadUrl({
+      objectKey: found.file.objectKey,
+      fileName: found.file.fileName,
+      expiresInSeconds: DOWNLOAD_URL_EXPIRES_SEC,
+    });
+
+    return {
+      downloadUrl,
+      fileName: found.file.fileName,
+      sizeBytes: found.file.sizeBytes,
+      expiresInSeconds: DOWNLOAD_URL_EXPIRES_SEC,
+    };
+  }
+
+  public async deleteFile(
+    rawCode: string,
+    fileId: string,
+    now = new Date(),
+  ): Promise<VaultSessionSummary> {
+    const code = normalizeVaultCode(rawCode);
+    const removed = await this.repo.deleteFile(code, fileId);
+    if (!removed) {
+      throw new VaultServiceError(404, 'FILE_NOT_FOUND', 'File tidak ditemukan.');
+    }
+
+    await this.safeDeleteObjects([removed.deletedObjectKey]);
+    return this.getSession(code, now);
+  }
+
+  public async deleteSession(rawCode: string, ownerSecret?: string): Promise<void> {
+    const code = normalizeVaultCode(rawCode);
+    const found = await this.repo.findSessionWithFilesByCode(code);
+    if (!found) {
+      return;
+    }
+
+    if (!ownerSecret) {
+      throw new VaultServiceError(
+        403,
+        'UNAUTHORIZED',
+        'Hanya pembuat ruang yang dapat menghapus seluruh ruang penyimpanan.',
+      );
+    }
+
+    const expected = Buffer.from(found.session.ownerSecretHash, 'utf8');
+    const provided = Buffer.from(hashSecret(ownerSecret), 'utf8');
+    if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) {
+      throw new VaultServiceError(
+        403,
+        'UNAUTHORIZED',
+        'Token pemilik tidak valid untuk menghapus ruang ini.',
+      );
+    }
+
+    const objectKeys = await this.repo.deleteSessionById(found.session.id);
+    await this.safeDeleteObjects(objectKeys);
+  }
+
+  public async cleanupExpired(now = new Date()): Promise<{
+    expiredSessionCount: number;
+    reclaimedUploadCount: number;
+    deletedObjectCount: number;
+  }> {
+    const staleUploadBefore = new Date(now.getTime() - STALE_UPLOAD_MS);
+    const res = await this.repo.purgeExpired(now, staleUploadBefore);
+    await this.safeDeleteObjects(res.deletedObjectKeys);
+    return {
+      expiredSessionCount: res.expiredSessionCount,
+      reclaimedUploadCount: res.reclaimedUploadCount,
+      deletedObjectCount: res.deletedObjectKeys.length,
+    };
+  }
+
+  private toSummary(session: StoredVaultSession, files: StoredVaultFile[]): VaultSessionSummary {
+    const mappedFiles: VaultFileRecord[] = files.map((f) => ({
+      id: f.id,
+      fileName: f.fileName,
+      mimeType: f.mimeType,
+      sizeBytes: f.sizeBytes,
+      status: f.status,
+      uploadedBy: f.uploadedBy,
+      createdAt: f.createdAt.toISOString(),
+      expiresAt: f.expiresAt.toISOString(),
+    }));
+
+    const usedBytes = Math.max(0, session.usedBytes);
+    return {
+      code: session.code,
+      deviceName: session.deviceName,
+      quotaBytes: session.quotaBytes,
+      usedBytes,
+      remainingBytes: Math.max(0, session.quotaBytes - usedBytes),
+      createdAt: session.createdAt.toISOString(),
+      expiresAt: session.expiresAt.toISOString(),
+      files: mappedFiles,
+    };
+  }
+
+  private generateCode(): string {
+    const bytes = crypto.randomBytes(CODE_LENGTH);
+    let code = '';
+    for (let i = 0; i < CODE_LENGTH; i++) {
+      code += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+    }
+    return code;
+  }
+
+  private async safeDeleteObjects(keys: string[]): Promise<void> {
+    if (keys.length === 0) return;
+    try {
+      await this.storage.deleteObjects(keys);
+    } catch (err) {
+      console.warn('[vault] Gagal menghapus sebagian objek di Cloudflare R2:', err);
+    }
+  }
+}

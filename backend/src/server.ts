@@ -12,7 +12,16 @@ import type {
   NetworkInfoResponse,
 } from '../../shared/types.js';
 import { ConnectionCoordinator } from './connectionCoordinator.js';
+import { runSchemaMigration } from './db/migrate.js';
+import { PostgresVaultRepository } from './db/postgresVaultRepo.js';
+import { CloudflareR2Storage, readR2ConfigFromEnv } from './r2Storage.js';
 import { SessionManager } from './sessionManager.js';
+import { createVaultRouter } from './vaultRoutes.js';
+import {
+  DEFAULT_VAULT_QUOTA_BYTES,
+  DEFAULT_VAULT_RETENTION_HOURS,
+  VaultService,
+} from './vaultService.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const FRONTEND_PORT = Number(process.env.FRONTEND_PORT ?? 5173);
@@ -97,11 +106,74 @@ app.use(express.json({ limit: '16kb' }));
 
 const sessionManager = new SessionManager();
 
+const VAULT_QUOTA_BYTES =
+  Number(process.env.VAULT_QUOTA_MB) > 0
+    ? Math.floor(Number(process.env.VAULT_QUOTA_MB) * 1024 * 1024)
+    : DEFAULT_VAULT_QUOTA_BYTES;
+const VAULT_RETENTION_HOURS =
+  Number(process.env.VAULT_RETENTION_HOURS) > 0
+    ? Number(process.env.VAULT_RETENTION_HOURS)
+    : DEFAULT_VAULT_RETENTION_HOURS;
+
+let vaultRepo: PostgresVaultRepository | null = null;
+let vaultService: VaultService | null = null;
+let vaultCleanupTimer: NodeJS.Timeout | null = null;
+
+async function initCloudVault(): Promise<void> {
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+  const r2Config = readR2ConfigFromEnv();
+
+  if (!databaseUrl || !r2Config) {
+    console.log(
+      '[Private Share] Cloud Vault (Neon + R2) belum aktif — isi DATABASE_URL dan kredensial R2_* untuk mengaktifkan mode 500 MB / 24 jam.',
+    );
+    return;
+  }
+
+  try {
+    // Per Neon best practices, prefer direct/unpooled connection for idempotent schema setup
+    const migrationUrl = process.env.DATABASE_URL_UNPOOLED?.trim() || databaseUrl;
+    await runSchemaMigration(migrationUrl);
+
+    vaultRepo = new PostgresVaultRepository(databaseUrl);
+    const storage = new CloudflareR2Storage(r2Config);
+    vaultService = new VaultService(vaultRepo, storage, {
+      quotaBytes: VAULT_QUOTA_BYTES,
+      retentionHours: VAULT_RETENTION_HOURS,
+    });
+
+    console.log(
+      `[Private Share] Cloud Vault aktif: Neon Postgres + Cloudflare R2 (${Math.round(
+        VAULT_QUOTA_BYTES / (1024 * 1024),
+      )} MB/sesi, kedaluwarsa ${VAULT_RETENTION_HOURS} jam).`,
+    );
+
+    // Run initial cleanup + periodic 10-minute expiration sweep
+    void vaultService.cleanupExpired().catch((err) => {
+      console.warn('[vault] Pembersihan awal gagal:', err);
+    });
+    vaultCleanupTimer = setInterval(() => {
+      void vaultService?.cleanupExpired().catch((err) => {
+        console.warn('[vault] Pembersihan berkala gagal:', err);
+      });
+    }, 10 * 60 * 1000);
+    vaultCleanupTimer.unref();
+  } catch (err) {
+    console.error('[Private Share] Gagal menginisialisasi Cloud Vault (Neon + R2):', err);
+    vaultService = null;
+  }
+}
+
+app.use('/api/vault', createVaultRouter(() => vaultService));
+
 app.get('/api/health', (_req, res) => {
   const stats = sessionManager.getStats();
   res.json({
     status: 'ok',
-    storage: 'ephemeral-memory-only',
+    p2pSignaling: 'ephemeral-memory-only',
+    cloudVaultEnabled: Boolean(vaultService),
+    cloudVaultQuotaMb: Math.round(VAULT_QUOTA_BYTES / (1024 * 1024)),
+    cloudVaultRetentionHours: VAULT_RETENTION_HOURS,
     activeSessions: stats.activeSessions,
     connectedPeers: stats.connectedPeers,
     uptimeSeconds: Math.floor(process.uptime()),
@@ -113,6 +185,11 @@ app.get('/api/config', (_req, res) => {
     iceServers: buildIceServers(),
     sessionTtlMs: sessionManager.waitingTtlMs,
     maxCodeLength: 6,
+    cloudVault: {
+      enabled: Boolean(vaultService),
+      quotaBytes: VAULT_QUOTA_BYTES,
+      retentionHours: VAULT_RETENTION_HOURS,
+    },
   };
   res.json(response);
 });
@@ -167,17 +244,21 @@ const wss = new WebSocketServer({
 
 const coordinator = new ConnectionCoordinator(wss, sessionManager);
 
+void initCloudVault();
+
 server.listen(PORT, HOST, () => {
   const lanIps = getLanIpv4Addresses();
   console.log(`\n[Private Share] Signaling backend aktif di http://localhost:${PORT}`);
   if (lanIps.length > 0) {
     console.log(`[Private Share] Alamat LAN Wi-Fi terdeteksi: ${lanIps.map((ip) => `http://${ip}:${PORT}`).join(', ')}`);
   }
-  console.log('[Private Share] Penyimpanan file: TIDAK ADA (hanya koordinasi sesi di memori).\n');
+  console.log('[Private Share] Mode Hybrid siap: P2P WebRTC 4 jalur + Cloud Vault (Neon & R2).\n');
 });
 
 function shutdown() {
   coordinator.dispose();
+  if (vaultCleanupTimer) clearInterval(vaultCleanupTimer);
+  void vaultRepo?.close();
   wss.close(() => {
     server.close(() => process.exit(0));
   });

@@ -195,6 +195,24 @@ export function LinkIcon(props: IconProps) {
   );
 }
 
+export function CloudIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props.size, props)}>
+      <path d="M17.5 19H9a5 5 0 0 1-.5-9.97A6.5 6.5 0 0 1 20 11.5a4 4 0 0 1-2.5 7.5Z" />
+    </svg>
+  );
+}
+
+export function TrashIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props.size, props)}>
+      <path d="M3 6h18" />
+      <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+    </svg>
+  );
+}
+
 export function ShareLogoIcon(props: IconProps) {
   return (
     <svg {...baseProps(props.size ?? 20, props)}>
