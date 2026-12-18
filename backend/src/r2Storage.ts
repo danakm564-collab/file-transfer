@@ -1,9 +1,13 @@
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
   HeadObjectCommand,
   PutObjectCommand,
   S3Client,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
@@ -14,6 +18,26 @@ export interface ObjectStorageClient {
     contentLength: number;
     expiresInSeconds: number;
   }): Promise<string>;
+  createMultipartUpload(params: {
+    objectKey: string;
+    contentType: string;
+  }): Promise<string>;
+  createPresignedPartUrl(params: {
+    objectKey: string;
+    uploadId: string;
+    partNumber: number;
+    contentLength: number;
+    expiresInSeconds: number;
+  }): Promise<string>;
+  completeMultipartUpload(params: {
+    objectKey: string;
+    uploadId: string;
+    parts: Array<{ partNumber: number; etag: string }>;
+  }): Promise<void>;
+  abortMultipartUpload(params: {
+    objectKey: string;
+    uploadId: string;
+  }): Promise<void>;
   headObject(objectKey: string): Promise<{ exists: boolean; contentLength: number }>;
   createPresignedDownloadUrl(params: {
     objectKey: string;
@@ -52,10 +76,11 @@ export function readR2ConfigFromEnv(): R2Config | null {
 }
 
 function buildContentDisposition(fileName: string): string {
-  const asciiFallback = fileName
-    .replace(/[^\x20-\x7E]/g, '_')
-    .replace(/["\\]/g, '_')
-    .slice(0, 180) || 'download';
+  const asciiFallback =
+    fileName
+      .replace(/[^\x20-\x7E]/g, '_')
+      .replace(/["\\]/g, '_')
+      .slice(0, 180) || 'download';
   const encodedUtf8 = encodeURIComponent(fileName).replace(
     /[!'()*]/g,
     (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
@@ -79,7 +104,6 @@ export class CloudflareR2Storage implements ObjectStorageClient {
         accessKeyId: config.accessKeyId,
         secretAccessKey: config.secretAccessKey,
       },
-      // Disable flexible checksum headers that require extra CORS preflight headers in browsers
       requestChecksumCalculation: 'WHEN_REQUIRED',
       responseChecksumValidation: 'WHEN_REQUIRED',
     });
@@ -99,6 +123,80 @@ export class CloudflareR2Storage implements ObjectStorageClient {
     });
 
     return getSignedUrl(this.client, cmd, { expiresIn: params.expiresInSeconds });
+  }
+
+  public async createMultipartUpload(params: {
+    objectKey: string;
+    contentType: string;
+  }): Promise<string> {
+    const res = await this.client.send(
+      new CreateMultipartUploadCommand({
+        Bucket: this.bucket,
+        Key: params.objectKey,
+        ContentType: params.contentType,
+      }),
+    );
+    if (!res.UploadId) {
+      throw new Error('Cloudflare R2 tidak mengembalikan UploadId multipart.');
+    }
+    return res.UploadId;
+  }
+
+  public async createPresignedPartUrl(params: {
+    objectKey: string;
+    uploadId: string;
+    partNumber: number;
+    contentLength: number;
+    expiresInSeconds: number;
+  }): Promise<string> {
+    const cmd = new UploadPartCommand({
+      Bucket: this.bucket,
+      Key: params.objectKey,
+      UploadId: params.uploadId,
+      PartNumber: params.partNumber,
+      ContentLength: params.contentLength,
+    });
+
+    return getSignedUrl(this.client, cmd, { expiresIn: params.expiresInSeconds });
+  }
+
+  public async completeMultipartUpload(params: {
+    objectKey: string;
+    uploadId: string;
+    parts: Array<{ partNumber: number; etag: string }>;
+  }): Promise<void> {
+    const sorted = [...params.parts]
+      .sort((a, b) => a.partNumber - b.partNumber)
+      .map((p) => ({
+        PartNumber: p.partNumber,
+        ETag: p.etag,
+      }));
+
+    await this.client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: this.bucket,
+        Key: params.objectKey,
+        UploadId: params.uploadId,
+        MultipartUpload: { Parts: sorted },
+      }),
+    );
+  }
+
+  public async abortMultipartUpload(params: {
+    objectKey: string;
+    uploadId: string;
+  }): Promise<void> {
+    try {
+      await this.client.send(
+        new AbortMultipartUploadCommand({
+          Bucket: this.bucket,
+          Key: params.objectKey,
+          UploadId: params.uploadId,
+        }),
+      );
+    } catch {
+      // Ignore NoSuchUpload if already aborted/completed
+    }
   }
 
   public async headObject(objectKey: string): Promise<{ exists: boolean; contentLength: number }> {
@@ -141,7 +239,6 @@ export class CloudflareR2Storage implements ObjectStorageClient {
     const unique = Array.from(new Set(objectKeys.filter(Boolean)));
     if (unique.length === 0) return;
 
-    // S3 DeleteObjects supports up to 1000 keys per call
     for (let i = 0; i < unique.length; i += 1000) {
       const batch = unique.slice(i, i + 1000);
       await this.client.send(

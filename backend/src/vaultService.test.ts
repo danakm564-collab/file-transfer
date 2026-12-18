@@ -199,12 +199,46 @@ class InMemoryVaultRepo implements VaultRepository {
 class FakeR2Storage implements ObjectStorageClient {
   public readonly objects = new Map<string, number>();
   public readonly deletedKeys: string[] = [];
+  public readonly multipartUploads = new Map<string, { key: string; expectedBytes: number }>();
+  public readonly abortedUploads: string[] = [];
 
   async createPresignedUploadUrl(params: {
     objectKey: string;
     contentLength: number;
   }): Promise<string> {
     return `https://r2.test/put/${encodeURIComponent(params.objectKey)}?len=${params.contentLength}`;
+  }
+
+  async createMultipartUpload(params: { objectKey: string }): Promise<string> {
+    const id = `mp-${this.multipartUploads.size + 1}`;
+    this.multipartUploads.set(id, { key: params.objectKey, expectedBytes: 0 });
+    return id;
+  }
+
+  async createPresignedPartUrl(params: {
+    objectKey: string;
+    uploadId: string;
+    partNumber: number;
+    contentLength: number;
+  }): Promise<string> {
+    const mp = this.multipartUploads.get(params.uploadId);
+    if (mp) mp.expectedBytes += params.contentLength;
+    return `https://r2.test/part/${encodeURIComponent(params.objectKey)}/${params.partNumber}`;
+  }
+
+  async completeMultipartUpload(params: {
+    objectKey: string;
+    uploadId: string;
+  }): Promise<void> {
+    const mp = this.multipartUploads.get(params.uploadId);
+    if (!mp) throw new Error('Unknown multipart upload');
+    this.objects.set(params.objectKey, mp.expectedBytes);
+    this.multipartUploads.delete(params.uploadId);
+  }
+
+  async abortMultipartUpload(params: { uploadId: string }): Promise<void> {
+    this.abortedUploads.push(params.uploadId);
+    this.multipartUploads.delete(params.uploadId);
   }
 
   async headObject(objectKey: string) {
@@ -358,4 +392,41 @@ test('enforces global storage hard cap across multiple sessions to stay inside R
     sizeBytes: 450 * 1024 * 1024,
   });
   assert.ok(up2.uploadUrl.startsWith('https://r2.test/put/'));
+});
+
+test('supports parallel multipart upload creation, completion, and abort cleanup', async () => {
+  const repo = new InMemoryVaultRepo();
+  const r2 = new FakeR2Storage();
+  const svc = new VaultService(repo, r2);
+
+  const created = await svc.createSession('Laptop');
+  const size20Mb = 20 * 1024 * 1024;
+  const mp = await svc.requestMultipartUpload(created.session.code, {
+    fileName: 'clip-4k.mp4',
+    mimeType: 'video/mp4',
+    sizeBytes: size20Mb,
+  });
+
+  // 20 MiB / 8 MiB partSize = 3 parts (8 + 8 + 4 MiB)
+  assert.equal(mp.parts.length, 3);
+  assert.equal(mp.parts[0].sizeBytes, 8 * 1024 * 1024);
+  assert.equal(mp.parts[2].sizeBytes, 4 * 1024 * 1024);
+
+  const completed = await svc.completeMultipartUpload(
+    created.session.code,
+    mp.fileId,
+    mp.uploadId,
+    mp.parts.map((p) => ({ partNumber: p.partNumber, etag: `"etag-${p.partNumber}"` })),
+  );
+  assert.equal(completed.files.length, 1);
+  assert.equal(completed.usedBytes, size20Mb);
+
+  // Aborting another multipart upload frees quota and calls AbortMultipartUpload on R2
+  const mp2 = await svc.requestMultipartUpload(created.session.code, {
+    fileName: 'cancelled.mp4',
+    sizeBytes: size20Mb,
+  });
+  const afterAbort = await svc.abortMultipartUpload(created.session.code, mp2.fileId, mp2.uploadId);
+  assert.ok(r2.abortedUploads.includes(mp2.uploadId));
+  assert.equal(afterAbort.usedBytes, size20Mb);
 });

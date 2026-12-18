@@ -92,6 +92,27 @@ export interface PresignUploadResponse {
   remainingBytes: number;
 }
 
+export interface MultipartPartPresign {
+  partNumber: number;
+  uploadUrl: string;
+  sizeBytes: number;
+}
+
+export interface PresignMultipartResponse {
+  fileId: string;
+  uploadId: string;
+  partSize: number;
+  expiresInSeconds: number;
+  parts: MultipartPartPresign[];
+  usedBytes: number;
+  remainingBytes: number;
+}
+
+export interface CompletedPartInput {
+  partNumber: number;
+  etag: string;
+}
+
 export interface PresignDownloadResponse {
   downloadUrl: string;
   fileName: string;

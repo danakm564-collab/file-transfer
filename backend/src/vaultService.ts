@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import type {
+  CompletedPartInput,
   CreateVaultSessionResponse,
+  MultipartPartPresign,
   PresignDownloadResponse,
+  PresignMultipartResponse,
   PresignUploadResponse,
   VaultFileRecord,
   VaultSessionSummary,
@@ -11,7 +14,9 @@ import type { ObjectStorageClient } from './r2Storage.js';
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const CODE_LENGTH = 6;
 const STALE_UPLOAD_MS = 25 * 60 * 1000; // Reclaim abandoned uploads after 25 minutes
-const UPLOAD_URL_EXPIRES_SEC = 15 * 60; // 15 minutes to complete upload
+const UPLOAD_URL_EXPIRES_SEC = 15 * 60; // 15 minutes for single PUT
+const MULTIPART_URL_EXPIRES_SEC = 30 * 60; // 30 minutes for large multipart uploads
+const MULTIPART_PART_SIZE_BYTES = 8 * 1024 * 1024; // 8 MiB per part (>= 5 MiB S3 minimum)
 const DOWNLOAD_URL_EXPIRES_SEC = 5 * 60; // 5 minutes per download link
 
 export const DEFAULT_VAULT_QUOTA_BYTES = 500 * 1024 * 1024; // 500 MiB per session
@@ -330,6 +335,183 @@ export class VaultService {
       usedBytes: reserved.data.usedBytes,
       remainingBytes: Math.max(0, reserved.data.quotaBytes - reserved.data.usedBytes),
     };
+  }
+
+  public async requestMultipartUpload(
+    rawCode: string,
+    input: {
+      fileName: string;
+      mimeType?: string;
+      sizeBytes: number;
+      uploadedBy?: string;
+    },
+    now = new Date(),
+  ): Promise<PresignMultipartResponse> {
+    const code = normalizeVaultCode(rawCode);
+    if (code.length < CODE_LENGTH) {
+      throw new VaultServiceError(400, 'INVALID_INPUT', 'Kode ruang tidak valid.');
+    }
+
+    const sizeBytes = Math.floor(Number(input.sizeBytes));
+    if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+      throw new VaultServiceError(400, 'INVALID_INPUT', 'Ukuran file tidak valid untuk multipart.');
+    }
+
+    if (sizeBytes > this.quotaBytes) {
+      throw new VaultServiceError(
+        413,
+        'QUOTA_EXCEEDED',
+        `Ukuran file (${formatMb(sizeBytes)}) melebihi batas kuota ruang ${formatMb(this.quotaBytes)}.`,
+        { quotaBytes: this.quotaBytes, remainingBytes: this.quotaBytes },
+      );
+    }
+
+    const fileId = crypto.randomUUID();
+    const safeName = sanitizeVaultFileName(input.fileName);
+    const mimeType =
+      typeof input.mimeType === 'string' && input.mimeType.trim().length > 0
+        ? input.mimeType.trim().slice(0, 150)
+        : 'application/octet-stream';
+    const uploadedBy = sanitizeDeviceLabel(input.uploadedBy);
+    const objectKey = `vault/${code}/${fileId}/${safeName}`;
+    const staleBefore = new Date(now.getTime() - STALE_UPLOAD_MS);
+
+    const reserved = await this.repo.reserveFileUpload({
+      code,
+      fileId,
+      objectKey,
+      fileName: safeName,
+      mimeType,
+      sizeBytes,
+      uploadedBy,
+      staleBefore,
+      now,
+      globalMaxBytes: this.globalMaxBytes,
+    });
+
+    if (!reserved.ok) {
+      if (reserved.reason === 'NOT_FOUND') {
+        throw new VaultServiceError(404, 'SESSION_NOT_FOUND', 'Ruang penyimpanan tidak ditemukan.');
+      }
+      if (reserved.reason === 'EXPIRED') {
+        throw new VaultServiceError(410, 'SESSION_EXPIRED', 'Ruang penyimpanan sudah kedaluwarsa (24 jam).');
+      }
+      if (reserved.reason === 'GLOBAL_STORAGE_FULL') {
+        throw new VaultServiceError(
+          507,
+          'GLOBAL_STORAGE_FULL',
+          'Kapasitas Cloud Sementara sedang penuh (batas aman gratis 10 GB tercapai). Gunakan mode P2P 4 Jalur atau coba beberapa saat lagi.',
+          {
+            globalMaxBytes: this.globalMaxBytes,
+            globalRemainingBytes: reserved.globalRemainingBytes ?? 0,
+          },
+        );
+      }
+      const remaining = reserved.remainingBytes ?? 0;
+      throw new VaultServiceError(
+        413,
+        'QUOTA_EXCEEDED',
+        `Kuota 500 MB tidak cukup. Sisa ruang tersedia: ${formatMb(remaining)}.`,
+        {
+          quotaBytes: reserved.quotaBytes ?? this.quotaBytes,
+          remainingBytes: remaining,
+        },
+      );
+    }
+
+    if (reserved.data.reclaimedObjectKeys.length > 0) {
+      void this.safeDeleteObjects(reserved.data.reclaimedObjectKeys);
+    }
+
+    let uploadId: string;
+    try {
+      uploadId = await this.storage.createMultipartUpload({
+        objectKey,
+        contentType: mimeType,
+      });
+    } catch (err) {
+      await this.repo.deleteFile(code, fileId);
+      throw err;
+    }
+
+    const totalParts = Math.ceil(sizeBytes / MULTIPART_PART_SIZE_BYTES);
+    const parts: MultipartPartPresign[] = [];
+    for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
+      const start = (partNumber - 1) * MULTIPART_PART_SIZE_BYTES;
+      const partLen = Math.min(MULTIPART_PART_SIZE_BYTES, sizeBytes - start);
+      const uploadUrl = await this.storage.createPresignedPartUrl({
+        objectKey,
+        uploadId,
+        partNumber,
+        contentLength: partLen,
+        expiresInSeconds: MULTIPART_URL_EXPIRES_SEC,
+      });
+      parts.push({ partNumber, uploadUrl, sizeBytes: partLen });
+    }
+
+    return {
+      fileId,
+      uploadId,
+      partSize: MULTIPART_PART_SIZE_BYTES,
+      expiresInSeconds: MULTIPART_URL_EXPIRES_SEC,
+      parts,
+      usedBytes: reserved.data.usedBytes,
+      remainingBytes: Math.max(0, reserved.data.quotaBytes - reserved.data.usedBytes),
+    };
+  }
+
+  public async completeMultipartUpload(
+    rawCode: string,
+    fileId: string,
+    uploadId: string,
+    parts: CompletedPartInput[],
+    now = new Date(),
+  ): Promise<VaultSessionSummary> {
+    const code = normalizeVaultCode(rawCode);
+    const found = await this.repo.findFileByCodeAndId(code, fileId);
+    if (!found) {
+      throw new VaultServiceError(404, 'FILE_NOT_FOUND', 'Data upload multipart tidak ditemukan.');
+    }
+
+    if (found.session.expiresAt.getTime() <= now.getTime()) {
+      await this.storage.abortMultipartUpload({ objectKey: found.file.objectKey, uploadId });
+      const keys = await this.repo.deleteSessionById(found.session.id);
+      await this.safeDeleteObjects(keys);
+      throw new VaultServiceError(410, 'SESSION_EXPIRED', 'Ruang penyimpanan sudah kedaluwarsa.');
+    }
+
+    if (!uploadId || !Array.isArray(parts) || parts.length === 0) {
+      throw new VaultServiceError(400, 'INVALID_INPUT', 'Daftar bagian upload multipart tidak lengkap.');
+    }
+
+    await this.storage.completeMultipartUpload({
+      objectKey: found.file.objectKey,
+      uploadId,
+      parts,
+    });
+
+    return this.completeUpload(code, fileId, now);
+  }
+
+  public async abortMultipartUpload(
+    rawCode: string,
+    fileId: string,
+    uploadId: string,
+    now = new Date(),
+  ): Promise<VaultSessionSummary> {
+    const code = normalizeVaultCode(rawCode);
+    const found = await this.repo.findFileByCodeAndId(code, fileId);
+    if (found && uploadId) {
+      await this.storage.abortMultipartUpload({
+        objectKey: found.file.objectKey,
+        uploadId,
+      });
+    }
+    const removed = await this.repo.deleteFile(code, fileId);
+    if (removed) {
+      await this.safeDeleteObjects([removed.deletedObjectKey]);
+    }
+    return this.getSession(code, now);
   }
 
   public async completeUpload(

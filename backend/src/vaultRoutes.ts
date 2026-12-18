@@ -132,6 +132,80 @@ export function createVaultRouter(getVaultService: () => VaultService | null): R
     }
   });
 
+  // Reserve quota & create 4-parallel S3 Multipart Upload presigned part URLs for large files (>16 MB)
+  router.post('/sessions/:code/uploads/multipart', limitUpload, async (req: Request, res: Response) => {
+    const svc = requireService(res);
+    if (!svc) return;
+    try {
+      const { fileName, mimeType, sizeBytes, uploadedBy } = req.body ?? {};
+      if (typeof fileName !== 'string' || typeof sizeBytes !== 'number') {
+        res.status(400).json({
+          code: 'INVALID_INPUT',
+          message: 'Nama file dan ukuran file wajib diisi.',
+        });
+        return;
+      }
+
+      const result = await svc.requestMultipartUpload(String(req.params.code ?? ''), {
+        fileName,
+        mimeType: typeof mimeType === 'string' ? mimeType : undefined,
+        sizeBytes,
+        uploadedBy: typeof uploadedBy === 'string' ? uploadedBy : undefined,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // Finalize S3 Multipart Upload on Cloudflare R2 and verify exact size
+  router.post(
+    '/sessions/:code/files/:fileId/complete-multipart',
+    async (req: Request, res: Response) => {
+      const svc = requireService(res);
+      if (!svc) return;
+      try {
+        const { uploadId, parts } = req.body ?? {};
+        if (typeof uploadId !== 'string' || !Array.isArray(parts)) {
+          res.status(400).json({
+            code: 'INVALID_INPUT',
+            message: 'uploadId dan parts wajib diisi.',
+          });
+          return;
+        }
+        const summary = await svc.completeMultipartUpload(
+          String(req.params.code ?? ''),
+          String(req.params.fileId ?? ''),
+          uploadId,
+          parts,
+        );
+        res.json(summary);
+      } catch (err) {
+        handleError(res, err);
+      }
+    },
+  );
+
+  // Abort S3 Multipart Upload on Cloudflare R2 and release reserved quota
+  router.post(
+    '/sessions/:code/files/:fileId/abort-multipart',
+    async (req: Request, res: Response) => {
+      const svc = requireService(res);
+      if (!svc) return;
+      try {
+        const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId : '';
+        const summary = await svc.abortMultipartUpload(
+          String(req.params.code ?? ''),
+          String(req.params.fileId ?? ''),
+          uploadId,
+        );
+        res.json(summary);
+      } catch (err) {
+        handleError(res, err);
+      }
+    },
+  );
+
   // Verify uploaded file in R2 via HeadObject and mark ready
   router.post('/sessions/:code/files/:fileId/complete', async (req: Request, res: Response) => {
     const svc = requireService(res);

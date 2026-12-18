@@ -44,7 +44,10 @@ import {
 } from './services/connection';
 import { FileTransferManager, formatBytes } from './services/fileTransfer';
 import {
+  MULTIPART_THRESHOLD_BYTES,
+  abortVaultMultipartUpload,
   clearActiveVault,
+  completeVaultMultipartUpload,
   completeVaultUpload,
   createVaultSession,
   deleteVaultFile,
@@ -52,9 +55,11 @@ import {
   fetchVaultDownloadUrl,
   fetchVaultSession,
   loadActiveVault,
+  requestVaultMultipartUpload,
   requestVaultUpload,
   saveActiveVault,
   uploadDirectlyToR2,
+  uploadMultipartToR2,
   type DirectUploadHandle,
 } from './services/vaultClient';
 
@@ -143,7 +148,7 @@ export function App() {
 
   const connectionRef = useRef<PeerConnectionService | null>(null);
   const transferRef = useRef<FileTransferManager | null>(null);
-  const uploadHandlesRef = useRef<Map<string, DirectUploadHandle>>(new Map());
+  const uploadHandlesRef = useRef<Map<string, DirectUploadHandle<unknown>>>(new Map());
   const autoJoinedRef = useRef(false);
   const restoredVaultRef = useRef(false);
   const prevOfferCountRef = useRef(0);
@@ -504,53 +509,112 @@ export function App() {
         ]);
 
         let reservedFileId: string | undefined;
+        let multipartUploadId: string | undefined;
         try {
-          const presigned = await requestVaultUpload(vault.code, {
-            fileName: file.name,
-            mimeType: file.type || 'application/octet-stream',
-            sizeBytes: file.size,
-            uploadedBy: uploaderName,
-          });
-          reservedFileId = presigned.fileId;
+          const useMultipart = file.size > MULTIPART_THRESHOLD_BYTES;
 
-          setVaultUploads((prev) =>
-            prev.map((item) =>
-              item.localId === localId
-                ? { ...item, fileId: presigned.fileId, status: 'uploading' }
-                : item,
-            ),
-          );
+          if (useMultipart) {
+            const mp = await requestVaultMultipartUpload(vault.code, {
+              fileName: file.name,
+              mimeType: file.type || 'application/octet-stream',
+              sizeBytes: file.size,
+              uploadedBy: uploaderName,
+            });
+            reservedFileId = mp.fileId;
+            multipartUploadId = mp.uploadId;
 
-          const handle = uploadDirectlyToR2(presigned.uploadUrl, file, (info) => {
             setVaultUploads((prev) =>
               prev.map((item) =>
                 item.localId === localId
-                  ? {
-                      ...item,
-                      loadedBytes: info.loadedBytes,
-                      progress: info.progress,
-                      speedBytesPerSec: info.speedBytesPerSec,
-                      etaSeconds: info.etaSeconds,
-                    }
+                  ? { ...item, fileId: mp.fileId, status: 'uploading' }
                   : item,
               ),
             );
-          });
-          uploadHandlesRef.current.set(localId, handle);
 
-          await handle.promise;
-          uploadHandlesRef.current.delete(localId);
+            const handle = uploadMultipartToR2(file, mp.partSize, mp.parts, (info) => {
+              setVaultUploads((prev) =>
+                prev.map((item) =>
+                  item.localId === localId
+                    ? {
+                        ...item,
+                        loadedBytes: info.loadedBytes,
+                        progress: info.progress,
+                        speedBytesPerSec: info.speedBytesPerSec,
+                        etaSeconds: info.etaSeconds,
+                      }
+                    : item,
+                ),
+              );
+            });
+            uploadHandlesRef.current.set(localId, handle);
 
-          setVaultUploads((prev) =>
-            prev.map((item) =>
-              item.localId === localId
-                ? { ...item, progress: 100, loadedBytes: file.size, status: 'verifying' }
-                : item,
-            ),
-          );
+            const completedParts = await handle.promise;
+            uploadHandlesRef.current.delete(localId);
 
-          const refreshed = await completeVaultUpload(vault.code, presigned.fileId);
-          setVault(refreshed);
+            setVaultUploads((prev) =>
+              prev.map((item) =>
+                item.localId === localId
+                  ? { ...item, progress: 100, loadedBytes: file.size, status: 'verifying' }
+                  : item,
+              ),
+            );
+
+            const refreshed = await completeVaultMultipartUpload(
+              vault.code,
+              mp.fileId,
+              mp.uploadId,
+              completedParts,
+            );
+            setVault(refreshed);
+          } else {
+            const presigned = await requestVaultUpload(vault.code, {
+              fileName: file.name,
+              mimeType: file.type || 'application/octet-stream',
+              sizeBytes: file.size,
+              uploadedBy: uploaderName,
+            });
+            reservedFileId = presigned.fileId;
+
+            setVaultUploads((prev) =>
+              prev.map((item) =>
+                item.localId === localId
+                  ? { ...item, fileId: presigned.fileId, status: 'uploading' }
+                  : item,
+              ),
+            );
+
+            const handle = uploadDirectlyToR2(presigned.uploadUrl, file, (info) => {
+              setVaultUploads((prev) =>
+                prev.map((item) =>
+                  item.localId === localId
+                    ? {
+                        ...item,
+                        loadedBytes: info.loadedBytes,
+                        progress: info.progress,
+                        speedBytesPerSec: info.speedBytesPerSec,
+                        etaSeconds: info.etaSeconds,
+                      }
+                    : item,
+                ),
+              );
+            });
+            uploadHandlesRef.current.set(localId, handle);
+
+            await handle.promise;
+            uploadHandlesRef.current.delete(localId);
+
+            setVaultUploads((prev) =>
+              prev.map((item) =>
+                item.localId === localId
+                  ? { ...item, progress: 100, loadedBytes: file.size, status: 'verifying' }
+                  : item,
+              ),
+            );
+
+            const refreshed = await completeVaultUpload(vault.code, presigned.fileId);
+            setVault(refreshed);
+          }
+
           setVaultUploads((prev) => prev.filter((item) => item.localId !== localId));
           setLiveAnnouncement(`${file.name} berhasil disimpan sementara di Cloudflare R2.`);
         } catch (err) {
@@ -558,9 +622,15 @@ export function App() {
           const isAbort = err instanceof Error && err.message === 'ABORTED';
 
           if (reservedFileId) {
-            void deleteVaultFile(vault.code, reservedFileId)
-              .then(setVault)
-              .catch(() => undefined);
+            if (multipartUploadId) {
+              void abortVaultMultipartUpload(vault.code, reservedFileId, multipartUploadId)
+                .then(setVault)
+                .catch(() => undefined);
+            } else {
+              void deleteVaultFile(vault.code, reservedFileId)
+                .then(setVault)
+                .catch(() => undefined);
+            }
           }
 
           if (isAbort) {
