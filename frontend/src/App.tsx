@@ -58,6 +58,7 @@ export function App() {
   } | null>(null);
 
   const [transportRoute, setTransportRoute] = useState<TransportRoute>('unknown');
+  const [activeLanes, setActiveLanes] = useState(0);
   const [lanUrls, setLanUrls] = useState<string[]>([]);
 
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
@@ -145,8 +146,9 @@ export function App() {
         setPendingRequest(null);
       },
       onRouteChange: setTransportRoute,
-      onDataChannelsState: (controlChannel, dataChannel, maxMessageSize) => {
-        transferManager.attachChannels(controlChannel, dataChannel, maxMessageSize);
+      onDataChannelsState: (controlChannel, dataChannels, maxMessageSize) => {
+        setActiveLanes(dataChannels.length);
+        transferManager.attachChannels(controlChannel, dataChannels, maxMessageSize);
       },
       onControlMessage: (data) => {
         transferManager.handleControlRaw(data);
@@ -174,6 +176,7 @@ export function App() {
         setPendingRequest(null);
         setGuestPendingInfo(null);
         setTransportRoute('unknown');
+        setActiveLanes(0);
         if (reason) {
           setNoticeMessage(reason);
         }
@@ -358,6 +361,7 @@ export function App() {
               sessionCode={sessionCode}
               verificationCode={verificationCode}
               transportRoute={transportRoute}
+              activeLanes={activeLanes}
               onEndSession={handleEndSession}
             />
           </div>

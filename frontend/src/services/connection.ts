@@ -13,6 +13,9 @@ import type {
   TransportRoute,
 } from '../../../shared/types';
 
+export const PARALLEL_LANES = 4;
+const LANE_LOW_THRESHOLD = 1024 * 1024; // 1 MiB per lane
+
 export interface ConnectionCallbacks {
   onPhaseChange: (phase: SessionPhase) => void;
   onSignalSocketChange: (online: boolean) => void;
@@ -38,7 +41,7 @@ export interface ConnectionCallbacks {
   onRouteChange: (route: TransportRoute) => void;
   onDataChannelsState: (
     controlChannel: RTCDataChannel | null,
-    dataChannel: RTCDataChannel | null,
+    dataChannels: RTCDataChannel[],
     maxMessageSize: number,
   ) => void;
   onControlMessage: (data: string) => void;
@@ -46,6 +49,14 @@ export interface ConnectionCallbacks {
   onNotice: (message: string) => void;
   onError: (message: string) => void;
   onSessionReset: (reason?: string) => void;
+}
+
+interface LaneConnection {
+  laneId: number;
+  pc: RTCPeerConnection;
+  controlChannel: RTCDataChannel | null;
+  dataChannel: RTCDataChannel | null;
+  pendingIceCandidates: SignalIceCandidate[];
 }
 
 export function detectLocalDevice(): { name: string; kind: DeviceKind } {
@@ -108,7 +119,6 @@ export async function fetchAppConfig(): Promise<AppConfigResponse> {
 }
 
 export async function fetchNetworkInfo(): Promise<NetworkInfoResponse | null> {
-  // Only query LAN IPs when running locally on localhost/private network
   if (hasExternalBackendUrl()) {
     return null;
   }
@@ -125,11 +135,8 @@ export async function fetchNetworkInfo(): Promise<NetworkInfoResponse | null> {
 
 export class PeerConnectionService {
   private ws: WebSocket | null = null;
-  private pc: RTCPeerConnection | null = null;
-  private controlChannel: RTCDataChannel | null = null;
-  private dataChannel: RTCDataChannel | null = null;
-  private channelsNotifiedOpen = false;
-  private pendingIceCandidates: SignalIceCandidate[] = [];
+  private readonly lanes = new Map<number, LaneConnection>();
+  private primaryConnected = false;
   private iceServers: IceServerConfig[] = [
     { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
   ];
@@ -142,7 +149,6 @@ export class PeerConnectionService {
   constructor(private readonly callbacks: ConnectionCallbacks) {}
 
   public async init(): Promise<void> {
-    // Fetch ICE config in parallel so Render wake-up doesn't block initial WebSocket connect
     void fetchAppConfig().then((config) => {
       this.iceServers = config.iceServers;
     });
@@ -274,7 +280,7 @@ export class PeerConnectionService {
         if (typeof event.data !== 'string') return;
         try {
           const msg = JSON.parse(event.data) as ServerSignalMessage;
-          this.handleSignalMessage(msg);
+          void this.handleSignalMessage(msg);
         } catch {
           // ignore malformed frames
         }
@@ -374,7 +380,7 @@ export class PeerConnectionService {
           verificationCode: msg.verificationCode,
         });
         this.setPhase('connecting-p2p');
-        await this.startWebRtc(msg.initiator);
+        await this.startAllLanes(msg.initiator);
         return;
 
       case 'peer-rejected':
@@ -385,20 +391,19 @@ export class PeerConnectionService {
         return;
 
       case 'webrtc-offer':
-        await this.handleRemoteOffer(msg.sdp);
+        await this.handleRemoteOffer(msg.laneId ?? 0, msg.sdp);
         return;
 
       case 'webrtc-answer':
-        await this.handleRemoteAnswer(msg.sdp);
+        await this.handleRemoteAnswer(msg.laneId ?? 0, msg.sdp);
         return;
 
       case 'webrtc-ice-candidate':
-        await this.handleRemoteIceCandidate(msg.candidate);
+        await this.handleRemoteIceCandidate(msg.laneId ?? 0, msg.candidate);
         return;
 
       case 'peer-disconnected':
         if (this.phase === 'waiting-peer') {
-          // Pending guest disconnected before host approval — keep session active
           this.callbacks.onPeerJoinRequest(null);
           this.callbacks.onNotice(msg.reason);
           return;
@@ -425,43 +430,79 @@ export class PeerConnectionService {
     }
   }
 
-  private async startWebRtc(isInitiator: boolean): Promise<void> {
+  private async startAllLanes(isInitiator: boolean): Promise<void> {
     this.cleanupRtcOnly();
+
+    if (isInitiator) {
+      // Launch 4 independent RTCPeerConnections in parallel (separate UDP/DTLS/SCTP pipes)
+      const tasks: Promise<void>[] = [];
+      for (let laneId = 0; laneId < PARALLEL_LANES; laneId++) {
+        tasks.push(this.createLane(laneId, true));
+      }
+      await Promise.all(tasks);
+    } else {
+      // Responder creates primary lane immediately; secondary lanes spin up on remote offers
+      await this.createLane(0, false);
+    }
+  }
+
+  private async createLane(laneId: number, isInitiator: boolean): Promise<void> {
+    this.disposeLane(laneId);
 
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers as RTCIceServer[],
     });
-    this.pc = pc;
-    this.pendingIceCandidates = [];
+
+    const lane: LaneConnection = {
+      laneId,
+      pc,
+      controlChannel: null,
+      dataChannel: null,
+      pendingIceCandidates: [],
+    };
+    this.lanes.set(laneId, lane);
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
         this.sendSignal({
           type: 'webrtc-ice-candidate',
+          laneId,
           candidate: event.candidate.toJSON(),
         });
       }
     };
 
     pc.onconnectionstatechange = () => {
-      if (!this.pc || this.pc !== pc) return;
+      const current = this.lanes.get(laneId);
+      if (!current || current.pc !== pc) return;
+
       switch (pc.connectionState) {
         case 'connected':
-          void this.inspectTransportRoute(pc);
+          if (laneId === 0) {
+            void this.inspectTransportRoute(pc);
+          }
           break;
         case 'failed':
-          this.callbacks.onError(
-            'Koneksi P2P gagal dibuat (mungkin terhalang firewall/NAT ketat tanpa server relay TURN).',
-          );
-          this.cleanupRtcOnly();
-          this.setPhase('idle');
-          this.callbacks.onSessionReset('Koneksi P2P gagal. Silakan mulai sesi baru.');
+          if (laneId === 0) {
+            this.callbacks.onError(
+              'Koneksi P2P gagal dibuat (mungkin terhalang firewall/NAT ketat tanpa server relay TURN).',
+            );
+            this.cleanupRtcOnly();
+            this.setPhase('idle');
+            this.callbacks.onSessionReset('Koneksi P2P gagal. Silakan mulai sesi baru.');
+          } else {
+            // Secondary turbo lane failed -> gracefully continue on remaining lanes
+            this.disposeLane(laneId);
+            this.emitActiveChannels();
+          }
           break;
         case 'disconnected':
-          this.callbacks.onNotice('Koneksi P2P sempat terganggu, mencoba memulihkan…');
+          if (laneId === 0) {
+            this.callbacks.onNotice('Koneksi P2P sempat terganggu, mencoba memulihkan…');
+          }
           break;
         case 'closed':
-          if (this.phase === 'connected') {
+          if (laneId === 0 && this.phase === 'connected') {
             this.setPhase('idle');
           }
           break;
@@ -469,56 +510,43 @@ export class PeerConnectionService {
     };
 
     if (isInitiator) {
-      const control = pc.createDataChannel('private-share-control', {
-        ordered: true,
-      });
-      // Unordered reliable SCTP channel eliminates Head-of-Line blocking on Wi-Fi
-      const data = pc.createDataChannel('private-share-data', {
-        ordered: false,
-      });
-      this.attachControlChannel(control, pc);
-      this.attachDataChannel(data, pc);
+      if (laneId === 0) {
+        const control = pc.createDataChannel('private-share-control', { ordered: true });
+        this.attachControlChannel(lane, control);
+      }
+      // Reliable unordered SCTP data lane avoids Wi-Fi Head-of-Line stalls
+      const data = pc.createDataChannel(`private-share-data-${laneId}`, { ordered: false });
+      this.attachDataChannel(lane, data);
 
       try {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
         this.sendSignal({
           type: 'webrtc-offer',
+          laneId,
           sdp: { type: offer.type, sdp: offer.sdp },
         });
       } catch {
-        this.callbacks.onError('Gagal memulai negosiasi WebRTC.');
+        if (laneId === 0) {
+          this.callbacks.onError('Gagal memulai negosiasi WebRTC.');
+        }
       }
     } else {
       pc.ondatachannel = (event) => {
         if (event.channel.label === 'private-share-control') {
-          this.attachControlChannel(event.channel, pc);
+          this.attachControlChannel(lane, event.channel);
         } else {
-          this.attachDataChannel(event.channel, pc);
+          this.attachDataChannel(lane, event.channel);
         }
       };
     }
   }
 
-  private maybeNotifyChannelsOpen(pc: RTCPeerConnection): void {
-    if (
-      !this.channelsNotifiedOpen &&
-      this.controlChannel?.readyState === 'open' &&
-      this.dataChannel?.readyState === 'open'
-    ) {
-      this.channelsNotifiedOpen = true;
-      const maxMsgSize = pc.sctp?.maxMessageSize ?? 65536;
-      this.setPhase('connected');
-      this.callbacks.onDataChannelsState(this.controlChannel, this.dataChannel, maxMsgSize);
-      void this.inspectTransportRoute(pc);
-    }
-  }
-
-  private attachControlChannel(channel: RTCDataChannel, pc: RTCPeerConnection): void {
-    this.controlChannel = channel;
+  private attachControlChannel(lane: LaneConnection, channel: RTCDataChannel): void {
+    lane.controlChannel = channel;
 
     channel.onopen = () => {
-      this.maybeNotifyChannelsOpen(pc);
+      this.emitActiveChannels();
     };
 
     channel.onmessage = (event) => {
@@ -532,17 +560,17 @@ export class PeerConnectionService {
     };
 
     channel.onclose = () => {
-      this.handleChannelClosed();
+      this.handlePrimaryClosed();
     };
   }
 
-  private attachDataChannel(channel: RTCDataChannel, pc: RTCPeerConnection): void {
-    this.dataChannel = channel;
+  private attachDataChannel(lane: LaneConnection, channel: RTCDataChannel): void {
+    lane.dataChannel = channel;
     channel.binaryType = 'arraybuffer';
-    channel.bufferedAmountLowThreshold = 2 * 1024 * 1024; // 2 MiB keeps pipeline saturated
+    channel.bufferedAmountLowThreshold = LANE_LOW_THRESHOLD;
 
     channel.onopen = () => {
-      this.maybeNotifyChannelsOpen(pc);
+      this.emitActiveChannels();
     };
 
     channel.onmessage = (event) => {
@@ -556,78 +584,137 @@ export class PeerConnectionService {
     };
 
     channel.onerror = () => {
-      this.callbacks.onError('Terjadi gangguan pada jalur data P2P.');
+      if (lane.laneId === 0) {
+        this.callbacks.onError('Terjadi gangguan pada jalur data P2P utama.');
+      }
     };
 
     channel.onclose = () => {
-      this.handleChannelClosed();
+      if (lane.laneId === 0) {
+        this.handlePrimaryClosed();
+      } else {
+        lane.dataChannel = null;
+        this.emitActiveChannels();
+      }
     };
   }
 
-  private handleChannelClosed(): void {
-    this.channelsNotifiedOpen = false;
-    this.callbacks.onDataChannelsState(null, null, 0);
-    if (this.phase === 'connected') {
+  private emitActiveChannels(): void {
+    const primary = this.lanes.get(0);
+    const controlOpen =
+      primary?.controlChannel?.readyState === 'open' ? primary.controlChannel : null;
+
+    const openDataChannels: RTCDataChannel[] = [];
+    let minMaxMsgSize = Number.POSITIVE_INFINITY;
+
+    const sortedIds = Array.from(this.lanes.keys()).sort((a, b) => a - b);
+    for (const id of sortedIds) {
+      const lane = this.lanes.get(id);
+      if (lane?.dataChannel && lane.dataChannel.readyState === 'open') {
+        openDataChannels.push(lane.dataChannel);
+        const sctpMax = lane.pc.sctp?.maxMessageSize;
+        if (sctpMax && sctpMax > 0) {
+          minMaxMsgSize = Math.min(minMaxMsgSize, sctpMax);
+        }
+      }
+    }
+
+    if (controlOpen && openDataChannels.length > 0) {
+      const safeMaxMsg = Number.isFinite(minMaxMsgSize) ? minMaxMsgSize : 65536;
+      if (!this.primaryConnected) {
+        this.primaryConnected = true;
+        this.setPhase('connected');
+        if (primary) {
+          void this.inspectTransportRoute(primary.pc);
+        }
+      }
+      this.callbacks.onDataChannelsState(controlOpen, openDataChannels, safeMaxMsg);
+    } else if (this.primaryConnected) {
+      this.callbacks.onDataChannelsState(null, [], 0);
+    }
+  }
+
+  private handlePrimaryClosed(): void {
+    const wasConnected = this.primaryConnected;
+    this.cleanupRtcOnly();
+    if (wasConnected || this.phase === 'connected') {
       this.setPhase('idle');
       this.callbacks.onSessionReset('Jalur transfer P2P ditutup.');
     }
   }
 
-  private async handleRemoteOffer(sdp: SignalSessionDescription): Promise<void> {
-    if (!this.pc) {
-      await this.startWebRtc(false);
+  private async handleRemoteOffer(laneId: number, sdp: SignalSessionDescription): Promise<void> {
+    if (laneId < 0 || laneId >= PARALLEL_LANES) return;
+    if (!this.lanes.has(laneId)) {
+      await this.createLane(laneId, false);
     }
-    const pc = this.pc;
-    if (!pc) return;
+    const lane = this.lanes.get(laneId);
+    if (!lane) return;
 
     try {
-      await pc.setRemoteDescription(new RTCSessionDescription(sdp as RTCSessionDescriptionInit));
-      await this.flushPendingIceCandidates(pc);
+      await lane.pc.setRemoteDescription(
+        new RTCSessionDescription(sdp as RTCSessionDescriptionInit),
+      );
+      await this.flushPendingIceCandidates(lane);
 
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
+      const answer = await lane.pc.createAnswer();
+      await lane.pc.setLocalDescription(answer);
       this.sendSignal({
         type: 'webrtc-answer',
+        laneId,
         sdp: { type: answer.type, sdp: answer.sdp },
       });
     } catch {
-      this.callbacks.onError('Gagal memproses penawaran koneksi WebRTC.');
+      if (laneId === 0) {
+        this.callbacks.onError('Gagal memproses penawaran koneksi WebRTC.');
+      }
     }
   }
 
-  private async handleRemoteAnswer(sdp: SignalSessionDescription): Promise<void> {
-    const pc = this.pc;
-    if (!pc) return;
+  private async handleRemoteAnswer(laneId: number, sdp: SignalSessionDescription): Promise<void> {
+    const lane = this.lanes.get(laneId);
+    if (!lane) return;
     try {
-      await pc.setRemoteDescription(new RTCSessionDescription(sdp as RTCSessionDescriptionInit));
-      await this.flushPendingIceCandidates(pc);
+      await lane.pc.setRemoteDescription(
+        new RTCSessionDescription(sdp as RTCSessionDescriptionInit),
+      );
+      await this.flushPendingIceCandidates(lane);
     } catch {
-      this.callbacks.onError('Gagal menyelesaikan negosiasi WebRTC.');
+      if (laneId === 0) {
+        this.callbacks.onError('Gagal menyelesaikan negosiasi WebRTC.');
+      }
     }
   }
 
-  private async handleRemoteIceCandidate(candidate: SignalIceCandidate): Promise<void> {
-    const pc = this.pc;
-    if (!pc) return;
+  private async handleRemoteIceCandidate(
+    laneId: number,
+    candidate: SignalIceCandidate,
+  ): Promise<void> {
+    if (laneId < 0 || laneId >= PARALLEL_LANES) return;
+    if (!this.lanes.has(laneId)) {
+      await this.createLane(laneId, false);
+    }
+    const lane = this.lanes.get(laneId);
+    if (!lane) return;
 
-    if (!pc.remoteDescription) {
-      this.pendingIceCandidates.push(candidate);
+    if (!lane.pc.remoteDescription) {
+      lane.pendingIceCandidates.push(candidate);
       return;
     }
 
     try {
-      await pc.addIceCandidate(new RTCIceCandidate(candidate as RTCIceCandidateInit));
+      await lane.pc.addIceCandidate(new RTCIceCandidate(candidate as RTCIceCandidateInit));
     } catch {
       // Ignore stale ICE candidates during teardown
     }
   }
 
-  private async flushPendingIceCandidates(pc: RTCPeerConnection): Promise<void> {
-    const queued = this.pendingIceCandidates;
-    this.pendingIceCandidates = [];
+  private async flushPendingIceCandidates(lane: LaneConnection): Promise<void> {
+    const queued = lane.pendingIceCandidates;
+    lane.pendingIceCandidates = [];
     for (const candidate of queued) {
       try {
-        await pc.addIceCandidate(new RTCIceCandidate(candidate as RTCIceCandidateInit));
+        await lane.pc.addIceCandidate(new RTCIceCandidate(candidate as RTCIceCandidateInit));
       } catch {
         // Ignore individual invalid candidate
       }
@@ -669,13 +756,12 @@ export class PeerConnectionService {
     }
   }
 
-  private cleanupRtcOnly(): void {
-    this.pendingIceCandidates = [];
-    this.channelsNotifiedOpen = false;
-    this.callbacks.onRouteChange('unknown');
-    this.callbacks.onDataChannelsState(null, null, 0);
+  private disposeLane(laneId: number): void {
+    const lane = this.lanes.get(laneId);
+    if (!lane) return;
+    this.lanes.delete(laneId);
 
-    for (const ch of [this.controlChannel, this.dataChannel]) {
+    for (const ch of [lane.controlChannel, lane.dataChannel]) {
       if (!ch) continue;
       ch.onopen = null;
       ch.onmessage = null;
@@ -687,19 +773,24 @@ export class PeerConnectionService {
         // ignore
       }
     }
-    this.controlChannel = null;
-    this.dataChannel = null;
 
-    if (this.pc) {
-      this.pc.onicecandidate = null;
-      this.pc.onconnectionstatechange = null;
-      this.pc.ondatachannel = null;
-      try {
-        this.pc.close();
-      } catch {
-        // ignore
-      }
-      this.pc = null;
+    lane.pc.onicecandidate = null;
+    lane.pc.onconnectionstatechange = null;
+    lane.pc.ondatachannel = null;
+    try {
+      lane.pc.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  private cleanupRtcOnly(): void {
+    this.primaryConnected = false;
+    this.callbacks.onRouteChange('unknown');
+    this.callbacks.onDataChannelsState(null, [], 0);
+
+    for (const laneId of Array.from(this.lanes.keys())) {
+      this.disposeLane(laneId);
     }
   }
 }

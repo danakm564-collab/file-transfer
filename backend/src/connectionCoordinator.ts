@@ -261,6 +261,7 @@ export class ConnectionCoordinator {
         this.sendToPeer(partnerId, {
           type: 'webrtc-offer',
           sdp: msg.sdp,
+          laneId: msg.laneId,
         });
         return;
       }
@@ -278,6 +279,7 @@ export class ConnectionCoordinator {
         this.sendToPeer(partnerId, {
           type: 'webrtc-answer',
           sdp: msg.sdp,
+          laneId: msg.laneId,
         });
         return;
       }
@@ -288,6 +290,7 @@ export class ConnectionCoordinator {
         this.sendToPeer(partnerId, {
           type: 'webrtc-ice-candidate',
           candidate: msg.candidate,
+          laneId: msg.laneId,
         });
         return;
       }
@@ -391,12 +394,24 @@ export class ConnectionCoordinator {
         return (
           typeof msg.sdp === 'object' &&
           msg.sdp !== null &&
-          typeof (msg.sdp as Record<string, unknown>).type === 'string'
+          typeof (msg.sdp as Record<string, unknown>).type === 'string' &&
+          this.isValidLaneId(msg.laneId)
         );
       case 'webrtc-ice-candidate':
-        return typeof msg.candidate === 'object' && msg.candidate !== null;
+        return (
+          typeof msg.candidate === 'object' &&
+          msg.candidate !== null &&
+          this.isValidLaneId(msg.laneId)
+        );
       default:
         return false;
     }
+  }
+
+  private isValidLaneId(laneId: unknown): boolean {
+    return (
+      laneId === undefined ||
+      (typeof laneId === 'number' && Number.isInteger(laneId) && laneId >= 0 && laneId < 8)
+    );
   }
 }

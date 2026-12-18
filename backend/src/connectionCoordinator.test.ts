@@ -98,23 +98,35 @@ test('full WebSocket signaling pairing, approval, WebRTC relay, binary rejection
     assert.equal(hostApproved.initiator, true);
     assert.equal(guestApproved.initiator, false);
 
-    // 5. Exchange SDP Offer, Answer, and ICE Candidate
-    sendJson(hostWs, { type: 'webrtc-offer', sdp: { type: 'offer', sdp: 'mock-offer-sdp' } });
+    // 5. Exchange SDP Offer, Answer, and ICE Candidate (including parallel laneId)
+    sendJson(hostWs, {
+      type: 'webrtc-offer',
+      laneId: 2,
+      sdp: { type: 'offer', sdp: 'mock-offer-sdp' },
+    });
     const recvOffer = await guestQ.next();
     assert.equal(recvOffer.type, 'webrtc-offer');
+    assert.equal(recvOffer.laneId, 2);
     assert.equal(recvOffer.sdp.sdp, 'mock-offer-sdp');
 
-    sendJson(guestWs, { type: 'webrtc-answer', sdp: { type: 'answer', sdp: 'mock-answer-sdp' } });
+    sendJson(guestWs, {
+      type: 'webrtc-answer',
+      laneId: 2,
+      sdp: { type: 'answer', sdp: 'mock-answer-sdp' },
+    });
     const recvAnswer = await hostQ.next();
     assert.equal(recvAnswer.type, 'webrtc-answer');
+    assert.equal(recvAnswer.laneId, 2);
     assert.equal(recvAnswer.sdp.sdp, 'mock-answer-sdp');
 
     sendJson(hostWs, {
       type: 'webrtc-ice-candidate',
+      laneId: 2,
       candidate: { candidate: 'candidate:1 1 UDP 2122252543 192.168.1.5 5000 typ host' },
     });
     const recvIce = await guestQ.next();
     assert.equal(recvIce.type, 'webrtc-ice-candidate');
+    assert.equal(recvIce.laneId, 2);
 
     // 6. Binary file payloads sent to signaling backend must be rejected
     hostWs.send(Buffer.from([1, 2, 3, 4]));

@@ -9,6 +9,7 @@ import {
   formatBytes,
   formatEta,
   sanitizeFileName,
+  selectLeastBufferedLane,
 } from './fileTransfer.js';
 
 test('encodeChunkPacket and decodeChunkPacket round-trip binary payload accurately', () => {
@@ -28,11 +29,31 @@ test('decodeChunkPacket rejects truncated buffers', () => {
   assert.equal(decodeChunkPacket(new ArrayBuffer(4)), null);
 });
 
-test('chooseSafeChunkSize scales up to 240 KiB on 256 KiB+ SCTP peers and clamps safely on smaller peers', () => {
+test('chooseSafeChunkSize targets 64 KiB Wi-Fi SCTP sweet spot and clamps safely on smaller peers', () => {
   assert.equal(chooseSafeChunkSize(16384), 16384);
   assert.equal(chooseSafeChunkSize(65536), 65536 - CHUNK_HEADER_BYTES - 1024);
-  assert.equal(chooseSafeChunkSize(262144), 240 * 1024);
+  assert.equal(chooseSafeChunkSize(262144), 64 * 1024);
   assert.equal(chooseSafeChunkSize(0), 64 * 1024);
+});
+
+test('selectLeastBufferedLane dispatches dynamically to lowest-buffered open lane', () => {
+  const lanes = [
+    { id: 0, readyState: 'open', bufferedAmount: 1_500_000 },
+    { id: 1, readyState: 'closed', bufferedAmount: 0 },
+    { id: 2, readyState: 'open', bufferedAmount: 250_000 },
+    { id: 3, readyState: 'open', bufferedAmount: 900_000 },
+  ];
+
+  const picked = selectLeastBufferedLane(lanes, 2_000_000);
+  assert.ok(picked);
+  assert.equal(picked.id, 2);
+
+  // Returns null when all open lanes hit high-water mark
+  const saturated = [
+    { id: 0, readyState: 'open', bufferedAmount: 2_100_000 },
+    { id: 1, readyState: 'open', bufferedAmount: 2_000_000 },
+  ];
+  assert.equal(selectLeastBufferedLane(saturated, 2_000_000), null);
 });
 
 test('OrderedChunkAssembler reassembles out-of-order chunks, ignores duplicates, and compacts blobs accurately', async () => {
@@ -41,16 +62,14 @@ test('OrderedChunkAssembler reassembles out-of-order chunks, ignores duplicates,
   const c2 = new Uint8Array([30, 31, 32]);
   const totalBytes = c0.byteLength + c1.byteLength + c2.byteLength;
 
-  // Low compaction threshold (6 bytes) forces intermediate Blob compaction during assembly
   const assembler = new OrderedChunkAssembler(3, totalBytes, 6);
 
-  // Deliver out of order: 2 -> 0 -> duplicate 0 -> 1
   assert.equal(assembler.addChunk(2, c2), true);
   assert.equal(assembler.isComplete(), false);
 
   assert.equal(assembler.addChunk(0, c0), true);
-  assert.equal(assembler.addChunk(0, c0), false); // duplicate ignored
-  assert.equal(assembler.addChunk(99, c0), false); // out-of-range ignored
+  assert.equal(assembler.addChunk(0, c0), false);
+  assert.equal(assembler.addChunk(99, c0), false);
   assert.equal(assembler.isComplete(), false);
 
   assert.equal(assembler.addChunk(1, c1), true);

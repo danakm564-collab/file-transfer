@@ -5,14 +5,36 @@ import type {
 } from '../../../shared/types';
 
 export const CHUNK_HEADER_BYTES = 8;
-const DEFAULT_CHUNK_SIZE = 64 * 1024; // 64 KiB fallback if SCTP maxMessageSize unavailable
+const DEFAULT_CHUNK_SIZE = 64 * 1024; // 64 KiB sweet spot on Wi-Fi SCTP (fast loss recovery + low JS overhead)
 const MIN_CHUNK_SIZE = 16 * 1024;
-const MAX_CHUNK_SIZE = 240 * 1024; // 240 KiB — maximizes throughput on modern 256 KiB SCTP peers
+const MAX_CHUNK_SIZE = 64 * 1024;
 const READ_BLOCK_SIZE = 4 * 1024 * 1024; // 4 MiB sequential read-ahead disk block
-const HIGH_WATER_MARK = 6 * 1024 * 1024; // 6 MiB send pipeline cushion (well below 16 MiB hard cap)
-const LOW_WATER_MARK = 2 * 1024 * 1024; // 2 MiB wake-up threshold prevents SCTP starvation
+const LANE_HIGH_WATER_MARK = 2 * 1024 * 1024; // 2 MiB per parallel RTCPeerConnection lane (up to 8 MiB across 4 lanes)
+const LANE_LOW_WATER_MARK = 1 * 1024 * 1024; // 1 MiB per lane wake-up threshold
 const COMPACT_BLOB_BYTES = 16 * 1024 * 1024; // 16 MiB intermediate Blob compaction on receiver
 const PROGRESS_EMIT_INTERVAL_MS = 100;
+
+export interface LaneCandidate {
+  readyState: string;
+  bufferedAmount: number;
+}
+
+export function selectLeastBufferedLane<T extends LaneCandidate>(
+  lanes: readonly T[],
+  highWaterMark = LANE_HIGH_WATER_MARK,
+): T | null {
+  let best: T | null = null;
+  let minBuffered = highWaterMark;
+
+  for (const lane of lanes) {
+    if (lane.readyState !== 'open') continue;
+    if (lane.bufferedAmount < minBuffered) {
+      minBuffered = lane.bufferedAmount;
+      best = lane;
+    }
+  }
+  return best;
+}
 
 export function chooseSafeChunkSize(sctpMaxMessageSize: number): number {
   if (!Number.isFinite(sctpMaxMessageSize) || sctpMaxMessageSize <= 0) {
@@ -182,7 +204,7 @@ export interface FileTransferCallbacks {
 
 export class FileTransferManager {
   private controlChannel: RTCDataChannel | null = null;
-  private dataChannel: RTCDataChannel | null = null;
+  private dataChannels: RTCDataChannel[] = [];
   private chunkSize = DEFAULT_CHUNK_SIZE;
   private autoAccept = false;
   private nextNumericId = 1;
@@ -206,14 +228,16 @@ export class FileTransferManager {
 
   public attachChannels(
     controlChannel: RTCDataChannel | null,
-    dataChannel: RTCDataChannel | null,
+    dataChannels: RTCDataChannel[],
     maxMessageSize: number,
   ): void {
     this.controlChannel = controlChannel;
-    this.dataChannel = dataChannel;
-    this.chunkSize = chooseSafeChunkSize(maxMessageSize);
+    this.dataChannels = dataChannels;
+    if (maxMessageSize > 0) {
+      this.chunkSize = chooseSafeChunkSize(maxMessageSize);
+    }
 
-    if (!controlChannel || !dataChannel) {
+    if (!controlChannel || dataChannels.length === 0) {
       for (const rec of this.outgoing.values()) {
         if (rec.item.status === 'transferring' || rec.item.status === 'offered') {
           rec.abortController.abort();
@@ -234,12 +258,8 @@ export class FileTransferManager {
   }
 
   public offerFiles(files: File[]): void {
-    if (
-      !this.controlChannel ||
-      this.controlChannel.readyState !== 'open' ||
-      !this.dataChannel ||
-      this.dataChannel.readyState !== 'open'
-    ) {
+    const hasOpenData = this.dataChannels.some((ch) => ch.readyState === 'open');
+    if (!this.controlChannel || this.controlChannel.readyState !== 'open' || !hasOpenData) {
       this.callbacks.onStatusAnnouncement('Perangkat belum terhubung untuk mengirim file.');
       return;
     }
@@ -638,8 +658,7 @@ export class FileTransferManager {
   }
 
   private async streamFile(rec: OutgoingRecord): Promise<void> {
-    const dataChannel = this.dataChannel;
-    if (!dataChannel || dataChannel.readyState !== 'open') {
+    if (!this.hasOpenDataChannel()) {
       rec.item.status = 'error';
       rec.item.errorMessage = 'Jalur transfer P2P tidak terbuka.';
       this.emitState();
@@ -663,11 +682,12 @@ export class FileTransferManager {
 
     let seq = 0;
     let pushedBytes = 0;
+    const usedChannels = new Set<RTCDataChannel>();
 
     try {
       while (nextBlockPromise !== null) {
         const blockBuf = await nextBlockPromise;
-        if (abortController.signal.aborted || dataChannel.readyState !== 'open') {
+        if (abortController.signal.aborted || !this.hasOpenDataChannel()) {
           return;
         }
 
@@ -684,15 +704,18 @@ export class FileTransferManager {
         let blockOffset = 0;
 
         while (blockOffset < blockBytes.byteLength) {
-          if (abortController.signal.aborted || dataChannel.readyState !== 'open') {
+          if (abortController.signal.aborted || !this.hasOpenDataChannel()) {
             return;
           }
 
-          if (dataChannel.bufferedAmount >= HIGH_WATER_MARK) {
-            await this.waitForBufferDrain(dataChannel, abortController.signal);
-            if (abortController.signal.aborted || dataChannel.readyState !== 'open') {
+          // Dynamic Least-Buffered Lane Dispatch across up to 4 parallel RTCPeerConnection pipes
+          let targetLane = selectLeastBufferedLane(this.dataChannels, LANE_HIGH_WATER_MARK);
+          while (!targetLane) {
+            await this.waitForAnyLaneDrain(abortController.signal);
+            if (abortController.signal.aborted || !this.hasOpenDataChannel()) {
               return;
             }
+            targetLane = selectLeastBufferedLane(this.dataChannels, LANE_HIGH_WATER_MARK);
           }
 
           const sliceLen = Math.min(chunkSize, blockBytes.byteLength - blockOffset);
@@ -703,7 +726,8 @@ export class FileTransferManager {
             sliceLen === chunkSize
               ? scratch
               : scratch.subarray(0, CHUNK_HEADER_BYTES + sliceLen);
-          dataChannel.send(packet);
+          targetLane.send(packet);
+          usedChannels.add(targetLane);
 
           blockOffset += sliceLen;
           pushedBytes += sliceLen;
@@ -711,10 +735,10 @@ export class FileTransferManager {
 
           const now = performance.now();
           if (now - rec.lastEmitAt >= PROGRESS_EMIT_INTERVAL_MS) {
-            // Subtract bufferedAmount so UI shows real on-the-wire progress & speed
+            const totalBuffered = this.sumBufferedAmount(usedChannels);
             rec.item.transferredBytes = Math.min(
               file.size,
-              Math.max(rec.item.transferredBytes, pushedBytes - dataChannel.bufferedAmount),
+              Math.max(rec.item.transferredBytes, pushedBytes - totalBuffered),
             );
             this.updateMetrics(rec, now);
             rec.lastEmitAt = now;
@@ -723,14 +747,14 @@ export class FileTransferManager {
         }
       }
 
-      if (abortController.signal.aborted || dataChannel.readyState !== 'open') {
+      if (abortController.signal.aborted || !this.hasOpenDataChannel()) {
         return;
       }
 
-      // Flush remaining SCTP buffer while continuing to update live progress
-      await this.waitForFullFlush(dataChannel, rec, pushedBytes, abortController.signal);
+      // Flush remaining SCTP buffers across all used parallel lanes
+      await this.waitForFullFlush(usedChannels, rec, pushedBytes, abortController.signal);
 
-      if (abortController.signal.aborted || dataChannel.readyState !== 'open') {
+      if (abortController.signal.aborted || !this.hasOpenDataChannel()) {
         return;
       }
 
@@ -740,7 +764,6 @@ export class FileTransferManager {
         totalBytes: file.size,
       });
 
-      // Mark completed if receiver ACK hasn't already marked it
       if (rec.item.status === 'transferring') {
         rec.item.progress = 100;
         rec.item.transferredBytes = file.size;
@@ -765,9 +788,28 @@ export class FileTransferManager {
     }
   }
 
-  private waitForBufferDrain(channel: RTCDataChannel, signal: AbortSignal): Promise<void> {
+  private hasOpenDataChannel(): boolean {
+    return this.dataChannels.some((ch) => ch.readyState === 'open');
+  }
+
+  private sumBufferedAmount(channels: Iterable<RTCDataChannel>): number {
+    let total = 0;
+    for (const ch of channels) {
+      if (ch.readyState === 'open') {
+        total += ch.bufferedAmount;
+      }
+    }
+    return total;
+  }
+
+  private waitForAnyLaneDrain(signal: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
-      if (signal.aborted || channel.bufferedAmount <= LOW_WATER_MARK) {
+      const snapshot = this.dataChannels.filter((ch) => ch.readyState === 'open');
+      if (
+        signal.aborted ||
+        snapshot.length === 0 ||
+        selectLeastBufferedLane(snapshot, LANE_HIGH_WATER_MARK) !== null
+      ) {
         resolve();
         return;
       }
@@ -776,69 +818,78 @@ export class FileTransferManager {
       const done = () => {
         if (settled) return;
         settled = true;
-        channel.removeEventListener('bufferedamountlow', onLow);
-        channel.removeEventListener('close', done);
+        for (const ch of snapshot) {
+          ch.removeEventListener('bufferedamountlow', onLow);
+          ch.removeEventListener('close', done);
+        }
         signal.removeEventListener('abort', done);
         window.clearInterval(pollTimer);
         resolve();
       };
 
       const onLow = () => {
-        if (channel.bufferedAmount <= HIGH_WATER_MARK) {
+        if (selectLeastBufferedLane(this.dataChannels, LANE_HIGH_WATER_MARK) !== null) {
           done();
         }
       };
 
-      channel.addEventListener('bufferedamountlow', onLow);
-      channel.addEventListener('close', done);
+      for (const ch of snapshot) {
+        ch.addEventListener('bufferedamountlow', onLow);
+        ch.addEventListener('close', done);
+      }
       signal.addEventListener('abort', done);
 
-      // Lightweight backup poll ONLY resolves once buffer actually drops below LOW_WATER_MARK
       const pollTimer = window.setInterval(() => {
         if (
           signal.aborted ||
-          channel.readyState !== 'open' ||
-          channel.bufferedAmount <= LOW_WATER_MARK
+          !this.hasOpenDataChannel() ||
+          selectLeastBufferedLane(this.dataChannels, LANE_LOW_WATER_MARK) !== null ||
+          selectLeastBufferedLane(this.dataChannels, LANE_HIGH_WATER_MARK) !== null
         ) {
           done();
         }
-      }, 15);
+      }, 12);
     });
   }
 
   private waitForFullFlush(
-    channel: RTCDataChannel,
+    usedChannels: Set<RTCDataChannel>,
     rec: OutgoingRecord,
     pushedBytes: number,
     signal: AbortSignal,
   ): Promise<void> {
     return new Promise((resolve) => {
-      if (signal.aborted || channel.readyState !== 'open' || channel.bufferedAmount === 0) {
+      if (
+        signal.aborted ||
+        !this.hasOpenDataChannel() ||
+        this.sumBufferedAmount(usedChannels) === 0
+      ) {
         resolve();
         return;
       }
 
       const timer = window.setInterval(() => {
-        if (signal.aborted || channel.readyState !== 'open' || rec.item.status !== 'transferring') {
+        if (signal.aborted || !this.hasOpenDataChannel() || rec.item.status !== 'transferring') {
           window.clearInterval(timer);
           resolve();
           return;
         }
 
+        const totalBuffered = this.sumBufferedAmount(usedChannels);
         const now = performance.now();
         rec.item.transferredBytes = Math.min(
           rec.item.size,
-          Math.max(rec.item.transferredBytes, pushedBytes - channel.bufferedAmount),
+          Math.max(rec.item.transferredBytes, pushedBytes - totalBuffered),
         );
         this.updateMetrics(rec, now);
         rec.lastEmitAt = now;
         this.emitState();
 
-        if (channel.bufferedAmount === 0) {
+        if (totalBuffered === 0) {
           window.clearInterval(timer);
           resolve();
         }
-      }, 40);
+      }, 35);
     });
   }
 

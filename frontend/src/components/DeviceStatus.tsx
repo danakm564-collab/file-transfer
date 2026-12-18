@@ -7,6 +7,7 @@ interface DeviceStatusProps {
   sessionCode: string | null;
   verificationCode: string | null;
   transportRoute: TransportRoute;
+  activeLanes: number;
   onEndSession: () => void;
 }
 
@@ -16,6 +17,7 @@ export function DeviceStatus({
   sessionCode,
   verificationCode,
   transportRoute,
+  activeLanes,
   onEndSession,
 }: DeviceStatusProps) {
   const visualState =
@@ -42,12 +44,14 @@ export function DeviceStatus({
     }
   })();
 
-  const routeLabel =
+  const baseRouteLabel =
     transportRoute === 'direct-p2p'
       ? 'P2P Langsung'
       : transportRoute === 'relay'
         ? 'Via Relay'
         : 'DTLS Terenkripsi';
+  const routeLabel =
+    activeLanes > 1 ? `${baseRouteLabel} · ${activeLanes} jalur` : baseRouteLabel;
 
   return (
     <div className="status-bar" aria-live="polite">

@@ -73,14 +73,17 @@ export type ClientSignalMessage =
   | {
       type: 'webrtc-offer';
       sdp: SignalSessionDescription;
+      laneId?: number;
     }
   | {
       type: 'webrtc-answer';
       sdp: SignalSessionDescription;
+      laneId?: number;
     }
   | {
       type: 'webrtc-ice-candidate';
       candidate: SignalIceCandidate;
+      laneId?: number;
     }
   | {
       type: 'end-session';
@@ -127,14 +130,17 @@ export type ServerSignalMessage =
   | {
       type: 'webrtc-offer';
       sdp: SignalSessionDescription;
+      laneId?: number;
     }
   | {
       type: 'webrtc-answer';
       sdp: SignalSessionDescription;
+      laneId?: number;
     }
   | {
       type: 'webrtc-ice-candidate';
       candidate: SignalIceCandidate;
+      laneId?: number;
     }
   | {
       type: 'peer-disconnected';
