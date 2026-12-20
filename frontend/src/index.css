@@ -1220,11 +1220,26 @@ button.device-chip:hover {
   border-color: var(--color-solar);
 }
 
-.dropzone[data-dragging='true'] {
+.dropzone[data-dragging='true'],
+.dropzone[data-pasted='true'] {
   border-color: var(--color-solar);
   border-style: solid;
   background: var(--color-solar-soft);
   transform: scale(0.994);
+}
+
+.kbd-key {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--color-hairline-strong);
+  background: var(--color-porcelain-solid);
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 500;
+  line-height: 1.4;
+  vertical-align: baseline;
 }
 
 .dropzone-icon {

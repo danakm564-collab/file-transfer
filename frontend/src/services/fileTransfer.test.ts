@@ -6,6 +6,7 @@ import {
   chooseSafeChunkSize,
   decodeChunkPacket,
   encodeChunkPacket,
+  extractPastedFiles,
   formatBytes,
   formatEta,
   sanitizeFileName,
@@ -93,4 +94,35 @@ test('formatBytes and formatEta produce human-readable Indonesian labels', () =>
   assert.equal(formatEta(0.4), '< 1 dtk');
   assert.equal(formatEta(45), '45 dtk');
   assert.equal(formatEta(125), '2 mnt 5 dtk');
+});
+
+test('extractPastedFiles preserves real filenames and auto-names generic clipboard screenshots', () => {
+  const fixedDate = new Date(2026, 11, 20, 23, 40, 5);
+  const realPdf = new File([new Uint8Array([1, 2, 3])], 'laporan.pdf', { type: 'application/pdf' });
+  const screenshot1 = new File([new Uint8Array([9, 8])], 'image.png', { type: 'image/png' });
+  const screenshot2 = new File([new Uint8Array([7, 6])], 'image.png', { type: 'image/png' });
+
+  const extracted = extractPastedFiles(
+    {
+      items: [
+        { kind: 'string', getAsFile: () => null },
+        { kind: 'file', getAsFile: () => realPdf },
+        { kind: 'file', getAsFile: () => screenshot1 },
+        { kind: 'file', getAsFile: () => screenshot2 },
+      ],
+      files: [realPdf],
+    },
+    fixedDate,
+  );
+
+  assert.equal(extracted.length, 3);
+  assert.equal(extracted[0].name, 'laporan.pdf');
+  assert.equal(extracted[1].name, 'tempel-20261220-234005.png');
+  assert.equal(extracted[2].name, 'tempel-20261220-234005-2.png');
+
+  // Falls back to clipboardData.files when items is empty, and ignores plain text
+  const fromFiles = extractPastedFiles({ items: [], files: [realPdf] }, fixedDate);
+  assert.equal(fromFiles.length, 1);
+  assert.equal(fromFiles[0].name, 'laporan.pdf');
+  assert.deepEqual(extractPastedFiles({ items: [{ kind: 'string', getAsFile: () => null }] }), []);
 });

@@ -151,6 +151,89 @@ export function sanitizeFileName(name: string): string {
   return cleaned.slice(0, 200) || 'file-tanpa-nama';
 }
 
+const GENERIC_CLIPBOARD_NAME_RE = /^(image(\.(png|jpe?g|webp|gif|bmp|avif))?|blob)$/i;
+
+function extensionFromMime(mimeType: string): string {
+  const map: Record<string, string> = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
+    'image/bmp': 'bmp',
+    'image/avif': 'avif',
+    'application/pdf': 'pdf',
+    'text/plain': 'txt',
+  };
+  return map[mimeType.toLowerCase()] ?? 'bin';
+}
+
+function formatClipboardStamp(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(
+    date.getHours(),
+  )}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+export interface ClipboardDataLike {
+  items?: ArrayLike<{ kind: string; getAsFile(): File | null }> | null;
+  files?: ArrayLike<File> | null;
+}
+
+/**
+ * Extracts files from a ClipboardEvent (screenshots or files copied from OS file manager),
+ * deduplicating items/files and assigning unique timestamped names to generic clipboard images.
+ */
+export function extractPastedFiles(
+  clipboardData: ClipboardDataLike | null | undefined,
+  now = new Date(),
+): File[] {
+  if (!clipboardData) return [];
+
+  const rawFiles: File[] = [];
+
+  if (clipboardData.items && clipboardData.items.length > 0) {
+    for (let i = 0; i < clipboardData.items.length; i++) {
+      const item = clipboardData.items[i];
+      if (item.kind !== 'file') continue;
+      const file = item.getAsFile();
+      if (file) rawFiles.push(file);
+    }
+  }
+
+  if (rawFiles.length === 0 && clipboardData.files && clipboardData.files.length > 0) {
+    for (let i = 0; i < clipboardData.files.length; i++) {
+      const file = clipboardData.files[i];
+      if (file) rawFiles.push(file);
+    }
+  }
+
+  if (rawFiles.length === 0) return [];
+
+  const stamp = formatClipboardStamp(now);
+  let genericCount = 0;
+
+  return rawFiles.map((file) => {
+    const trimmed = (file.name || '').trim();
+    if (trimmed.length > 0 && !GENERIC_CLIPBOARD_NAME_RE.test(trimmed)) {
+      return file;
+    }
+
+    genericCount += 1;
+    const dotIdx = trimmed.lastIndexOf('.');
+    const ext =
+      dotIdx > 0 && dotIdx < trimmed.length - 1
+        ? trimmed.slice(dotIdx + 1).toLowerCase()
+        : extensionFromMime(file.type || '');
+    const suffix = genericCount > 1 ? `-${genericCount}` : '';
+    const nextName = `tempel-${stamp}${suffix}.${ext}`;
+
+    return new File([file], nextName, {
+      type: file.type || 'application/octet-stream',
+      lastModified: file.lastModified || now.getTime(),
+    });
+  });
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
