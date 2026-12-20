@@ -13,11 +13,51 @@ export const MULTIPART_THRESHOLD_BYTES = 16 * 1024 * 1024; // Files > 16 MiB use
 const MULTIPART_CONCURRENCY = 4;
 
 const ACTIVE_VAULT_STORAGE_KEY = 'private-share:active-vault';
+const DOWNLOADED_VAULT_PREFIX = 'private-share:vault-downloaded:';
 
 export interface PersistedVaultRef {
   code: string;
   ownerSecret?: string;
   expiresAt: string;
+}
+
+export function loadDownloadedVaultFileIds(code: string): string[] {
+  try {
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) return [];
+    const raw = window.localStorage.getItem(`${DOWNLOADED_VAULT_PREFIX}${normalized}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string' && id.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function saveDownloadedVaultFileIds(code: string, ids: Iterable<string>): void {
+  try {
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) return;
+    const unique = Array.from(new Set(ids)).filter((id) => typeof id === 'string' && id.length > 0);
+    if (unique.length === 0) {
+      window.localStorage.removeItem(`${DOWNLOADED_VAULT_PREFIX}${normalized}`);
+    } else {
+      window.localStorage.setItem(`${DOWNLOADED_VAULT_PREFIX}${normalized}`, JSON.stringify(unique));
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+export function clearDownloadedVaultFileIds(code: string): void {
+  try {
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) return;
+    window.localStorage.removeItem(`${DOWNLOADED_VAULT_PREFIX}${normalized}`);
+  } catch {
+    // Ignore
+  }
 }
 
 export class VaultApiError extends Error {

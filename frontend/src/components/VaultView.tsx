@@ -318,11 +318,14 @@ interface VaultRightProps {
   vault: VaultSessionSummary | null;
   uploads: ActiveVaultUpload[];
   downloadingId: string | null;
+  downloadedIds: ReadonlySet<string>;
+  bulkDownloading: { current: number; total: number } | null;
   deletingId: string | null;
   onFilesSelected: (files: File[]) => void;
   onCancelUpload: (localId: string) => void;
   onDismissUpload: (localId: string) => void;
   onDownloadFile: (fileId: string) => void;
+  onDownloadAll: () => void;
   onDeleteFile: (fileId: string) => void;
 }
 
@@ -331,11 +334,14 @@ export function VaultRightSlate({
   vault,
   uploads,
   downloadingId,
+  downloadedIds,
+  bulkDownloading,
   deletingId,
   onFilesSelected,
   onCancelUpload,
   onDismissUpload,
   onDownloadFile,
+  onDownloadAll,
   onDeleteFile,
 }: VaultRightProps) {
   const quotaMb = Math.round(config.quotaBytes / (1024 * 1024));
@@ -506,6 +512,35 @@ export function VaultRightSlate({
           <h2 id="vault-files-heading" className="transfer-section-title">
             File Tersimpan ({vault.files.length})
           </h2>
+
+          {vault.files.length > 0 && (() => {
+            const allDownloaded = vault.files.every((f) => downloadedIds.has(f.id));
+            return (
+              <button
+                type="button"
+                className={`btn btn-sm ${allDownloaded ? 'btn-downloaded' : 'btn-glass'}`}
+                disabled={Boolean(bulkDownloading) || Boolean(downloadingId)}
+                onClick={onDownloadAll}
+              >
+                {bulkDownloading ? (
+                  <>
+                    <DownloadIcon size={15} />
+                    Mengunduh {bulkDownloading.current}/{bulkDownloading.total}…
+                  </>
+                ) : allDownloaded ? (
+                  <>
+                    <CheckIcon size={15} />
+                    Semua Terunduh
+                  </>
+                ) : (
+                  <>
+                    <DownloadIcon size={15} />
+                    Unduh Semua ({vault.files.length})
+                  </>
+                )}
+              </button>
+            );
+          })()}
         </div>
 
         {vault.files.length === 0 ? (
@@ -515,49 +550,75 @@ export function VaultRightSlate({
           </div>
         ) : (
           <ul className="transfer-list">
-            {vault.files.map((file) => (
-              <li key={file.id} className="transfer-row">
-                <div className="transfer-top">
-                  <div className="transfer-file-info">
-                    <div className="transfer-dir-icon">
-                      <FileIcon size={17} />
-                    </div>
-                    <div className="transfer-name-wrap">
-                      <div className="transfer-name" title={file.fileName}>
-                        {file.fileName}
-                      </div>
-                      <div className="transfer-meta tabular">
-                        <span>{formatBytes(file.sizeBytes)}</span>
-                        <span className="telemetry-sep" aria-hidden="true">·</span>
-                        <span>Dari {file.uploadedBy}</span>
-                      </div>
-                    </div>
-                  </div>
+            {vault.files.map((file) => {
+              const isPreparing = downloadingId === file.id;
+              const isDownloaded = downloadedIds.has(file.id);
 
-                  <div className="transfer-btn-group">
-                    <button
-                      type="button"
-                      className="btn obsidian-btn btn-sm"
-                      disabled={downloadingId === file.id}
-                      onClick={() => onDownloadFile(file.id)}
-                    >
-                      <DownloadIcon size={15} />
-                      {downloadingId === file.id ? 'Menyiapkan…' : 'Unduh'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-glass btn-sm"
-                      disabled={deletingId === file.id}
-                      onClick={() => onDeleteFile(file.id)}
-                      aria-label={`Hapus ${file.fileName}`}
-                      title="Hapus file dan bebaskan kuota"
-                    >
-                      <TrashIcon size={15} />
-                    </button>
+              return (
+                <li key={file.id} className="transfer-row">
+                  <div className="transfer-top">
+                    <div className="transfer-file-info">
+                      <div className="transfer-dir-icon">
+                        <FileIcon size={17} />
+                      </div>
+                      <div className="transfer-name-wrap">
+                        <div className="transfer-name" title={file.fileName}>
+                          {file.fileName}
+                        </div>
+                        <div className="transfer-meta tabular">
+                          <span>{formatBytes(file.sizeBytes)}</span>
+                          <span className="telemetry-sep" aria-hidden="true">·</span>
+                          <span>Dari {file.uploadedBy}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="transfer-btn-group">
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${
+                          isDownloaded && !isPreparing ? 'btn-downloaded' : 'obsidian-btn'
+                        }`}
+                        disabled={isPreparing || Boolean(bulkDownloading)}
+                        onClick={() => onDownloadFile(file.id)}
+                        title={
+                          isDownloaded
+                            ? 'Sudah terunduh — klik untuk unduh ulang'
+                            : `Unduh ${file.fileName}`
+                        }
+                      >
+                        {isPreparing ? (
+                          <>
+                            <DownloadIcon size={15} />
+                            Menyiapkan…
+                          </>
+                        ) : isDownloaded ? (
+                          <>
+                            <CheckIcon size={15} />
+                            Terunduh
+                          </>
+                        ) : (
+                          <>
+                            <DownloadIcon size={15} />
+                            Unduh
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-glass btn-sm"
+                        disabled={deletingId === file.id || Boolean(bulkDownloading)}
+                        onClick={() => onDeleteFile(file.id)}
+                        aria-label={`Hapus ${file.fileName}`}
+                        title="Hapus file dan bebaskan kuota"
+                      >
+                        <TrashIcon size={15} />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>

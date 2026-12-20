@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   CHUNK_HEADER_BYTES,
+  FileTransferManager,
   OrderedChunkAssembler,
   chooseSafeChunkSize,
   decodeChunkPacket,
@@ -125,4 +126,77 @@ test('extractPastedFiles preserves real filenames and auto-names generic clipboa
   assert.equal(fromFiles.length, 1);
   assert.equal(fromFiles[0].name, 'laporan.pdf');
   assert.deepEqual(extractPastedFiles({ items: [{ kind: 'string', getAsFile: () => null }] }), []);
+});
+
+test('FileTransferManager.triggerDownload marks received file as downloaded and emits state', () => {
+  let latestItems: Array<{ id: string; downloaded?: boolean; status: string }> = [];
+  const manager = new FileTransferManager({
+    onTransfersChange: (items) => {
+      latestItems = items;
+    },
+    onPendingOffersChange: () => undefined,
+    onStatusAnnouncement: () => undefined,
+  });
+
+  manager.setAutoAccept(true);
+  manager.handleControlRaw(
+    JSON.stringify({
+      type: 'file-offer',
+      offer: {
+        transferId: 'tx-dl-1',
+        numericId: 5,
+        name: 'foto.png',
+        size: 4,
+        mimeType: 'image/png',
+        chunkSize: 16,
+        totalChunks: 1,
+      },
+    }),
+  );
+
+  const origDoc = (globalThis as Record<string, unknown>).document;
+  const origCreateObjUrl = URL.createObjectURL;
+  const origRevokeObjUrl = URL.revokeObjectURL;
+  const clicked: Array<{ href: string; download: string }> = [];
+
+  (globalThis as Record<string, unknown>).document = {
+    createElement: () => {
+      const el = {
+        href: '',
+        download: '',
+        rel: '',
+        click() {
+          clicked.push({ href: el.href, download: el.download });
+        },
+        remove() {},
+      };
+      return el;
+    },
+    body: {
+      appendChild() {},
+    },
+  };
+  URL.createObjectURL = () => 'blob:mock-foto';
+  URL.revokeObjectURL = () => undefined;
+
+  try {
+    const chunk = encodeChunkPacket(5, 0, new Uint8Array([10, 20, 30, 40]));
+    manager.handleBinaryChunk(chunk);
+
+    assert.equal(latestItems.length, 1);
+    assert.equal(latestItems[0].status, 'completed');
+    assert.equal(latestItems[0].downloaded, undefined);
+
+    const ok = manager.triggerDownload('tx-dl-1');
+    assert.equal(ok, true);
+    assert.equal(clicked.length, 1);
+    assert.equal(clicked[0].href, 'blob:mock-foto');
+    assert.equal(clicked[0].download, 'foto.png');
+    assert.equal(latestItems[0].downloaded, true);
+  } finally {
+    (globalThis as Record<string, unknown>).document = origDoc;
+    URL.createObjectURL = origCreateObjUrl;
+    URL.revokeObjectURL = origRevokeObjUrl;
+    manager.reset();
+  }
 });

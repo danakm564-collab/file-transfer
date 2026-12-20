@@ -309,6 +309,7 @@ export interface FileTransferItem {
   status: TransferStatus;
   errorMessage?: string;
   downloadUrl?: string;
+  downloaded?: boolean;
   createdAt: number;
   completedAt?: number;
 }

@@ -489,6 +489,11 @@ export class FileTransferManager {
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
+
+    if (!rec.item.downloaded) {
+      rec.item.downloaded = true;
+      this.emitState();
+    }
     return true;
   }
 

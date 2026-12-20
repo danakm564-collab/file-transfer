@@ -10,6 +10,7 @@ import type {
   TransportRoute,
   VaultSessionSummary,
 } from '../../shared/types';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import { DeviceStatus } from './components/DeviceStatus';
 import { FilePicker } from './components/FilePicker';
 import {
@@ -47,6 +48,7 @@ import {
   MULTIPART_THRESHOLD_BYTES,
   abortVaultMultipartUpload,
   clearActiveVault,
+  clearDownloadedVaultFileIds,
   completeVaultMultipartUpload,
   completeVaultUpload,
   createVaultSession,
@@ -55,13 +57,21 @@ import {
   fetchVaultDownloadUrl,
   fetchVaultSession,
   loadActiveVault,
+  loadDownloadedVaultFileIds,
   requestVaultMultipartUpload,
   requestVaultUpload,
   saveActiveVault,
+  saveDownloadedVaultFileIds,
   uploadDirectlyToR2,
   uploadMultipartToR2,
   type DirectUploadHandle,
 } from './services/vaultClient';
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
 
 function readInitialUrlParams(): {
   joinCode: string;
@@ -136,6 +146,16 @@ export function App() {
   const [vaultBusy, setVaultBusy] = useState(false);
   const [vaultUploads, setVaultUploads] = useState<ActiveVaultUpload[]>([]);
   const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
+  const [downloadedVaultIds, setDownloadedVaultIds] = useState<Set<string>>(() => new Set());
+  const [vaultBulkDownloading, setVaultBulkDownloading] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+  const [p2pBulkDownloading, setP2pBulkDownloading] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+  const [downloadAllConfirm, setDownloadAllConfirm] = useState<'p2p' | 'vault' | null>(null);
   const [deletingFileId, setDeletingFileId] = useState<string | null>(null);
 
   const [errorMessage, setErrorMessage] = useState<string | null>(() =>
@@ -152,6 +172,16 @@ export function App() {
   const autoJoinedRef = useRef(false);
   const restoredVaultRef = useRef(false);
   const prevOfferCountRef = useRef(0);
+  const activeVaultCodeRef = useRef<string | null>(null);
+  activeVaultCodeRef.current = vault?.code ?? null;
+
+  useEffect(() => {
+    if (!vault?.code) {
+      setDownloadedVaultIds(new Set());
+      return;
+    }
+    setDownloadedVaultIds(new Set(loadDownloadedVaultFileIds(vault.code)));
+  }, [vault?.code]);
 
   useEffect(() => {
     if (pendingOffers.length > prevOfferCountRef.current) {
@@ -407,6 +437,30 @@ export function App() {
   const handleDownloadFile = useCallback((id: string) => {
     transferRef.current?.triggerDownload(id);
   }, []);
+
+  const executeP2PDownloadAll = useCallback(async () => {
+    const downloadable = transfers.filter(
+      (item) => item.direction === 'receive' && item.status === 'completed' && Boolean(item.downloadUrl),
+    );
+    if (downloadable.length === 0) return;
+
+    let started = 0;
+    try {
+      for (let i = 0; i < downloadable.length; i++) {
+        setP2pBulkDownloading({ current: i + 1, total: downloadable.length });
+        const ok = transferRef.current?.triggerDownload(downloadable[i].id) ?? false;
+        if (ok) started += 1;
+        if (i < downloadable.length - 1) {
+          await waitMs(250);
+        }
+      }
+      if (started > 0) {
+        setLiveAnnouncement(`${started} file mulai diunduh.`);
+      }
+    } finally {
+      setP2pBulkDownloading(null);
+    }
+  }, [transfers]);
 
   const handleRemoveTransfer = useCallback((id: string) => {
     transferRef.current?.removeFinishedItem(id);
@@ -664,13 +718,24 @@ export function App() {
     setVaultUploads((prev) => prev.filter((item) => item.localId !== localId));
   }, []);
 
+  const markVaultFileDownloaded = useCallback((code: string, fileId: string) => {
+    setDownloadedVaultIds((prev) => {
+      if (prev.has(fileId)) return prev;
+      const next = new Set(prev);
+      next.add(fileId);
+      saveDownloadedVaultFileIds(code, next);
+      return next;
+    });
+  }, []);
+
   const handleVaultDownload = useCallback(
     async (fileId: string) => {
       if (!vault) return;
+      const vaultCode = vault.code;
       setDownloadingFileId(fileId);
       setErrorMessage(null);
       try {
-        const res = await fetchVaultDownloadUrl(vault.code, fileId);
+        const res = await fetchVaultDownloadUrl(vaultCode, fileId);
         const a = document.createElement('a');
         a.href = res.downloadUrl;
         a.download = res.fileName;
@@ -678,23 +743,84 @@ export function App() {
         document.body.appendChild(a);
         a.click();
         a.remove();
+        markVaultFileDownloaded(vaultCode, fileId);
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : 'Gagal menyiapkan tautan unduhan.');
       } finally {
         setDownloadingFileId(null);
       }
     },
-    [vault],
+    [vault, markVaultFileDownloaded],
   );
+
+  const executeVaultDownloadAll = useCallback(async () => {
+    if (!vault || vault.files.length === 0) return;
+    const vaultCode = vault.code;
+    const files = [...vault.files];
+    setErrorMessage(null);
+
+    let succeeded = 0;
+    let failed = 0;
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        if (activeVaultCodeRef.current !== vaultCode) break;
+        const file = files[i];
+        setVaultBulkDownloading({ current: i + 1, total: files.length });
+        setDownloadingFileId(file.id);
+
+        try {
+          const res = await fetchVaultDownloadUrl(vaultCode, file.id);
+          if (activeVaultCodeRef.current !== vaultCode) break;
+          const a = document.createElement('a');
+          a.href = res.downloadUrl;
+          a.download = res.fileName;
+          a.rel = 'noopener';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          markVaultFileDownloaded(vaultCode, file.id);
+          succeeded += 1;
+        } catch {
+          failed += 1;
+        }
+
+        if (i < files.length - 1 && activeVaultCodeRef.current === vaultCode) {
+          await waitMs(450);
+        }
+      }
+
+      if (failed > 0) {
+        setErrorMessage(
+          succeeded > 0
+            ? `${succeeded} file diunduh, tetapi ${failed} file gagal disiapkan.`
+            : 'Gagal menyiapkan tautan unduhan untuk file di ruang ini.',
+        );
+      } else if (succeeded > 0) {
+        setLiveAnnouncement(`${succeeded} file mulai diunduh.`);
+      }
+    } finally {
+      setDownloadingFileId(null);
+      setVaultBulkDownloading(null);
+    }
+  }, [vault, markVaultFileDownloaded]);
 
   const handleVaultDeleteFile = useCallback(
     async (fileId: string) => {
       if (!vault) return;
+      const vaultCode = vault.code;
       setDeletingFileId(fileId);
       setErrorMessage(null);
       try {
-        const refreshed = await deleteVaultFile(vault.code, fileId);
+        const refreshed = await deleteVaultFile(vaultCode, fileId);
         setVault(refreshed);
+        setDownloadedVaultIds((prev) => {
+          if (!prev.has(fileId)) return prev;
+          const next = new Set(prev);
+          next.delete(fileId);
+          saveDownloadedVaultFileIds(vaultCode, next);
+          return next;
+        });
         setLiveAnnouncement('File dihapus dan kuota ruang telah dikembalikan.');
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : 'Gagal menghapus file.');
@@ -707,6 +833,7 @@ export function App() {
 
   const handleLeaveOrDeleteVault = useCallback(async () => {
     if (!vault) return;
+    const vaultCode = vault.code;
     // Abort any running uploads first
     for (const handle of uploadHandlesRef.current.values()) {
       handle.abort();
@@ -716,7 +843,8 @@ export function App() {
 
     if (vaultOwnerSecret) {
       try {
-        await deleteVaultSession(vault.code, vaultOwnerSecret);
+        await deleteVaultSession(vaultCode, vaultOwnerSecret);
+        clearDownloadedVaultFileIds(vaultCode);
         setNoticeMessage('Ruang sementara dan seluruh filenya di Cloudflare R2 telah dihapus.');
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : 'Gagal menghapus ruang.');
@@ -912,11 +1040,14 @@ export function App() {
               vault={vault}
               uploads={vaultUploads}
               downloadingId={downloadingFileId}
+              downloadedIds={downloadedVaultIds}
+              bulkDownloading={vaultBulkDownloading}
               deletingId={deletingFileId}
               onFilesSelected={handleVaultFilesSelected}
               onCancelUpload={handleCancelVaultUpload}
               onDismissUpload={handleDismissVaultUpload}
               onDownloadFile={handleVaultDownload}
+              onDownloadAll={() => setDownloadAllConfirm('vault')}
               onDeleteFile={handleVaultDeleteFile}
             />
           </main>
@@ -1004,8 +1135,10 @@ export function App() {
 
                 <TransferProgress
                   items={transfers}
+                  bulkDownloading={p2pBulkDownloading}
                   onCancel={handleCancelTransfer}
                   onDownload={handleDownloadFile}
+                  onDownloadAll={() => setDownloadAllConfirm('p2p')}
                   onRemove={handleRemoveTransfer}
                 />
               </section>
@@ -1030,6 +1163,60 @@ export function App() {
         onAcceptAll={handleAcceptAllOffers}
         onReject={handleRejectOffer}
       />
+
+      {(() => {
+        const isVaultConfirm = downloadAllConfirm === 'vault';
+        const isP2pConfirm = downloadAllConfirm === 'p2p';
+        const targetFiles = isVaultConfirm
+          ? (vault?.files ?? []).map((f) => ({
+              name: f.fileName,
+              size: f.sizeBytes,
+              downloaded: downloadedVaultIds.has(f.id),
+            }))
+          : isP2pConfirm
+            ? transfers
+                .filter(
+                  (t) =>
+                    t.direction === 'receive' &&
+                    t.status === 'completed' &&
+                    Boolean(t.downloadUrl),
+                )
+                .map((t) => ({
+                  name: t.name,
+                  size: t.size,
+                  downloaded: Boolean(t.downloaded),
+                }))
+            : [];
+
+        const totalBytes = targetFiles.reduce((acc, f) => acc + f.size, 0);
+        const alreadyCount = targetFiles.filter((f) => f.downloaded).length;
+        const subtitleParts = [`${targetFiles.length} file`, `Total ${formatBytes(totalBytes)}`];
+        if (alreadyCount > 0) {
+          subtitleParts.push(`${alreadyCount} sudah terunduh`);
+        }
+
+        return (
+          <ConfirmDialog
+            open={downloadAllConfirm !== null && targetFiles.length > 0}
+            title="Yakin ingin mengunduh semua file?"
+            subtitle={subtitleParts.join(' · ')}
+            description="Semua file di daftar akan diunduh ke perangkat Anda. Browser mungkin meminta izin untuk mengunduh beberapa file sekaligus."
+            fileNames={targetFiles.map((f) => f.name)}
+            confirmLabel="Ya, Unduh Semua"
+            cancelLabel="Cancel"
+            onConfirm={() => {
+              const mode = downloadAllConfirm;
+              setDownloadAllConfirm(null);
+              if (mode === 'vault') {
+                void executeVaultDownloadAll();
+              } else if (mode === 'p2p') {
+                void executeP2PDownloadAll();
+              }
+            }}
+            onCancel={() => setDownloadAllConfirm(null)}
+          />
+        );
+      })()}
 
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {liveAnnouncement}

@@ -3,26 +3,37 @@ import { formatBytes, formatEta, formatSpeed } from '../services/fileTransfer';
 import {
   ArrowDownLeftIcon,
   ArrowUpRightIcon,
+  CheckIcon,
   CloseIcon,
   DownloadIcon,
 } from './Icons';
 
 interface TransferProgressProps {
   items: FileTransferItem[];
+  bulkDownloading?: { current: number; total: number } | null;
   onCancel: (transferId: string) => void;
   onDownload: (transferId: string) => void;
+  onDownloadAll: () => void;
   onRemove: (transferId: string) => void;
 }
 
 export function TransferProgress({
   items,
+  bulkDownloading = null,
   onCancel,
   onDownload,
+  onDownloadAll,
   onRemove,
 }: TransferProgressProps) {
   if (items.length === 0) {
     return null;
   }
+
+  const downloadableItems = items.filter(
+    (item) => item.direction === 'receive' && item.status === 'completed' && Boolean(item.downloadUrl),
+  );
+  const allDownloaded =
+    downloadableItems.length > 0 && downloadableItems.every((item) => Boolean(item.downloaded));
 
   return (
     <section className="transfer-section" aria-labelledby="transfer-section-title">
@@ -30,6 +41,32 @@ export function TransferProgress({
         <h2 id="transfer-section-title" className="transfer-section-title">
           Transfer ({items.length})
         </h2>
+
+        {downloadableItems.length > 0 && (
+          <button
+            type="button"
+            className={`btn btn-sm ${allDownloaded ? 'btn-downloaded' : 'btn-glass'}`}
+            disabled={Boolean(bulkDownloading)}
+            onClick={onDownloadAll}
+          >
+            {bulkDownloading ? (
+              <>
+                <DownloadIcon size={15} />
+                Mengunduh {bulkDownloading.current}/{bulkDownloading.total}…
+              </>
+            ) : allDownloaded ? (
+              <>
+                <CheckIcon size={15} />
+                Semua Terunduh
+              </>
+            ) : (
+              <>
+                <DownloadIcon size={15} />
+                Unduh Semua ({downloadableItems.length})
+              </>
+            )}
+          </button>
+        )}
       </div>
 
       <ul className="transfer-list">
@@ -122,11 +159,26 @@ export function TransferProgress({
                   {isCompleted && !isSending && item.downloadUrl && (
                     <button
                       type="button"
-                      className="btn obsidian-btn btn-sm"
+                      className={`btn btn-sm ${item.downloaded ? 'btn-downloaded' : 'obsidian-btn'}`}
+                      disabled={Boolean(bulkDownloading)}
                       onClick={() => onDownload(item.id)}
+                      title={
+                        item.downloaded
+                          ? 'Sudah terunduh — klik untuk unduh ulang'
+                          : `Unduh ${item.name}`
+                      }
                     >
-                      <DownloadIcon size={15} />
-                      Simpan
+                      {item.downloaded ? (
+                        <>
+                          <CheckIcon size={15} />
+                          Terunduh
+                        </>
+                      ) : (
+                        <>
+                          <DownloadIcon size={15} />
+                          Unduh
+                        </>
+                      )}
                     </button>
                   )}
 
@@ -157,7 +209,11 @@ function statusText(item: FileTransferItem): string {
     case 'transferring':
       return item.direction === 'send' ? 'Mengirim' : 'Menerima';
     case 'completed':
-      return item.direction === 'send' ? 'Terkirim' : 'Siap disimpan';
+      return item.direction === 'send'
+        ? 'Terkirim'
+        : item.downloaded
+          ? 'Terunduh'
+          : 'Siap diunduh';
     case 'rejected':
       return item.errorMessage || 'Ditolak';
     case 'cancelled':

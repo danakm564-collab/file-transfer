@@ -813,6 +813,17 @@ button.device-chip:hover {
   background: var(--color-danger-soft);
 }
 
+.btn-downloaded {
+  background: var(--color-success-soft);
+  color: var(--color-success);
+  border-color: rgb(22 101 52 / 0.22);
+}
+
+.btn-downloaded:hover:not(:disabled) {
+  background: rgb(22 101 52 / 0.16);
+  border-color: rgb(22 101 52 / 0.34);
+}
+
 .btn-sm {
   min-height: 38px;
   padding: 0 15px;
@@ -1287,9 +1298,10 @@ button.device-chip:hover {
 
 .transfer-section-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 12px;
 }
 
 .transfer-section-title {
@@ -1569,6 +1581,62 @@ dialog.receive-dialog::backdrop {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+dialog.confirm-dialog {
+  width: min(420px, calc(100vw - 28px));
+}
+
+.confirm-form {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+}
+
+.confirm-copy {
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: var(--color-ink-muted);
+}
+
+.confirm-file-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: #ffffff;
+  border: 1px solid var(--color-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.confirm-file-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 0.82rem;
+  color: var(--color-ink);
+}
+
+.confirm-file-icon {
+  color: var(--color-ink-muted);
+  flex-shrink: 0;
+}
+
+.confirm-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.confirm-file-more {
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--color-ink-subtle);
+  padding-left: 22px;
 }
 
 /* ============================================================================
