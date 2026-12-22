@@ -45,17 +45,16 @@ function buildIceServers(): IceServerConfig[] {
 
   const servers: IceServerConfig[] = [
     {
-      urls: [
-        'stun:stun.l.google.com:19302',
-        'stun:stun1.l.google.com:19302',
-      ],
+      urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'],
     },
   ];
 
   // Optional TURN relay without storing any files on backend
   if (process.env.TURN_URL) {
     servers.push({
-      urls: process.env.TURN_URL.split(',').map((u) => u.trim()).filter(Boolean),
+      urls: process.env.TURN_URL.split(',')
+        .map((u) => u.trim())
+        .filter(Boolean),
       username: process.env.TURN_USERNAME,
       credential: process.env.TURN_CREDENTIAL,
     });
@@ -65,7 +64,12 @@ function buildIceServers(): IceServerConfig[] {
 }
 
 function getLanIpv4Addresses(): string[] {
-  const interfaces = os.networkInterfaces();
+  let interfaces: ReturnType<typeof os.networkInterfaces>;
+  try {
+    interfaces = os.networkInterfaces();
+  } catch {
+    return [];
+  }
   const candidates: Array<{ ip: string; score: number }> = [];
 
   for (const [name, entries] of Object.entries(interfaces)) {
@@ -100,7 +104,10 @@ app.set('trust proxy', 1);
 const rawCors = process.env.CORS_ORIGIN?.trim();
 const allowedOrigins =
   rawCors && rawCors !== '*'
-    ? rawCors.split(',').map((o) => o.trim()).filter(Boolean)
+    ? rawCors
+        .split(',')
+        .map((o) => o.trim())
+        .filter(Boolean)
     : true;
 app.use(cors({ origin: allowedOrigins }));
 app.use(express.json({ limit: '16kb' }));
@@ -161,11 +168,14 @@ async function initCloudVault(): Promise<void> {
     void vaultService.cleanupExpired().catch((err) => {
       console.warn('[vault] Pembersihan awal gagal:', err);
     });
-    vaultCleanupTimer = setInterval(() => {
-      void vaultService?.cleanupExpired().catch((err) => {
-        console.warn('[vault] Pembersihan berkala gagal:', err);
-      });
-    }, 10 * 60 * 1000);
+    vaultCleanupTimer = setInterval(
+      () => {
+        void vaultService?.cleanupExpired().catch((err) => {
+          console.warn('[vault] Pembersihan berkala gagal:', err);
+        });
+      },
+      10 * 60 * 1000,
+    );
     vaultCleanupTimer.unref();
   } catch (err) {
     console.error('[Private Share] Gagal menginisialisasi Cloud Vault (Neon + R2):', err);
@@ -173,7 +183,10 @@ async function initCloudVault(): Promise<void> {
   }
 }
 
-app.use('/api/vault', createVaultRouter(() => vaultService));
+app.use(
+  '/api/vault',
+  createVaultRouter(() => vaultService),
+);
 
 app.get('/api/health', async (_req, res) => {
   const stats = sessionManager.getStats();
@@ -206,6 +219,7 @@ app.get('/api/config', (_req, res) => {
     maxCodeLength: 6,
     cloudVault: {
       enabled: Boolean(vaultService),
+      supportsRetention: true,
       quotaBytes: VAULT_QUOTA_BYTES,
       retentionHours: VAULT_RETENTION_HOURS,
     },
@@ -269,7 +283,9 @@ server.listen(PORT, HOST, () => {
   const lanIps = getLanIpv4Addresses();
   console.log(`\n[Private Share] Signaling backend aktif di http://localhost:${PORT}`);
   if (lanIps.length > 0) {
-    console.log(`[Private Share] Alamat LAN Wi-Fi terdeteksi: ${lanIps.map((ip) => `http://${ip}:${PORT}`).join(', ')}`);
+    console.log(
+      `[Private Share] Alamat LAN Wi-Fi terdeteksi: ${lanIps.map((ip) => `http://${ip}:${PORT}`).join(', ')}`,
+    );
   }
   console.log('[Private Share] Mode Hybrid siap: P2P WebRTC 4 jalur + Cloud Vault (Neon & R2).\n');
 });

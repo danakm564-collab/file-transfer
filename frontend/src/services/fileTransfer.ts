@@ -1,3 +1,4 @@
+import { hasStorage, LocalWriter, historyEvent } from './localVault';
 import type {
   DataChannelControlMessage,
   FileOfferPayload,
@@ -90,12 +91,13 @@ export class OrderedChunkAssembler {
     private readonly compactThresholdBytes = COMPACT_BLOB_BYTES,
   ) {}
 
+  public flush?: (blob: Blob, next: number) => void;
+  public get next() {
+    return this.nextContiguousSeq;
+  }
+
   public addChunk(seq: number, payload: Uint8Array): boolean {
-    if (
-      seq < this.nextContiguousSeq ||
-      seq >= this.totalChunks ||
-      this.pendingSlots.has(seq)
-    ) {
+    if (seq < this.nextContiguousSeq || seq >= this.totalChunks || this.pendingSlots.has(seq)) {
       return false;
     }
 
@@ -111,7 +113,9 @@ export class OrderedChunkAssembler {
       this.nextContiguousSeq += 1;
 
       if (this.contiguousBytes >= this.compactThresholdBytes) {
-        this.compactedBlobs.push(new Blob(this.contiguousChunks));
+        const block = new Blob(this.contiguousChunks);
+        if (this.flush) this.flush(block, this.nextContiguousSeq);
+        else this.compactedBlobs.push(block);
         this.contiguousChunks = [];
         this.contiguousBytes = 0;
       }
@@ -257,6 +261,8 @@ export function formatEta(seconds: number | null): string {
 }
 
 interface OutgoingRecord {
+  confirmed?: number;
+  startSeq?: number;
   item: FileTransferItem;
   file: File;
   chunkSize: number;
@@ -268,6 +274,10 @@ interface OutgoingRecord {
 }
 
 interface IncomingRecord {
+  writer?: LocalWriter;
+  finishing?: boolean;
+  retry?: ReturnType<typeof setTimeout>;
+  lastChunk?: number;
   item: FileTransferItem;
   offer: FileOfferPayload;
   assembler: OrderedChunkAssembler;
@@ -330,6 +340,8 @@ export class FileTransferManager {
       }
       for (const rec of this.incoming.values()) {
         if (rec.item.status === 'transferring' || rec.item.status === 'offered') {
+          clearTimeout(rec.retry);
+          rec.writer?.abort();
           rec.assembler.clear();
           rec.item.status = 'cancelled';
           rec.item.errorMessage = 'Koneksi P2P terputus.';
@@ -399,6 +411,33 @@ export class FileTransferManager {
     this.emitState();
   }
 
+  // Keep the same approved peer and transfer ID. Never resume data with a new peer.
+  private watch(rec: IncomingRecord) {
+    clearTimeout(rec.retry);
+    rec.lastChunk = Date.now();
+    const tick = () => {
+      if (rec.item.status !== 'transferring' || rec.finishing) return;
+      if (Date.now() - (rec.lastChunk ?? 0) >= 8000) {
+        this.sendControl({
+          type: 'file-resume',
+          transferId: rec.item.id,
+          next: rec.assembler.next,
+        });
+        rec.lastChunk = Date.now();
+      }
+      rec.retry = setTimeout(tick, 4000);
+    };
+    rec.retry = setTimeout(tick, 4000);
+  }
+  private failSave(rec: IncomingRecord) {
+    if (rec.item.status !== 'transferring') return;
+    this.cancelTransfer(rec.item.id);
+    rec.item.status = 'error';
+    rec.item.errorMessage = 'Gagal menyimpan di perangkat. Periksa ruang kosong dan izin browser.';
+    rec.writer?.abort();
+    this.emitState();
+  }
+
   public acceptOffer(transferId: string): void {
     const offer = this.pendingOffers.get(transferId);
     if (!offer) return;
@@ -412,7 +451,17 @@ export class FileTransferManager {
       rec.lastSampleBytes = 0;
     }
 
-    this.sendControl({ type: 'file-accept', transferId });
+    if (!rec) return;
+    if (hasStorage()) {
+      rec.writer = new LocalWriter(offer, () => this.failSave(rec));
+      rec.assembler.flush = (block, next) =>
+        rec.writer!.write(block, () => {
+          if (rec.item.status === 'transferring')
+            this.sendControl({ type: 'file-progress', transferId, next });
+        });
+    }
+    if (typeof window !== 'undefined') this.watch(rec);
+    this.sendControl({ type: 'file-accept', transferId, windowed: !!rec.writer });
     this.emitState();
   }
 
@@ -431,6 +480,8 @@ export class FileTransferManager {
     const rec = this.incoming.get(transferId);
     if (rec) {
       rec.item.status = 'rejected';
+      clearTimeout(rec.retry);
+      rec.writer?.abort();
       rec.assembler.clear();
       this.incomingByNumericId.delete(rec.item.numericId);
     }
@@ -463,6 +514,8 @@ export class FileTransferManager {
     const inRec = this.incoming.get(transferId);
     if (inRec && (inRec.item.status === 'offered' || inRec.item.status === 'transferring')) {
       this.pendingOffers.delete(transferId);
+      clearTimeout(inRec.retry);
+      inRec.writer?.abort();
       inRec.assembler.clear();
       this.incomingByNumericId.delete(inRec.item.numericId);
       inRec.item.status = 'cancelled';
@@ -510,6 +563,8 @@ export class FileTransferManager {
       if (inRec.item.downloadUrl) {
         URL.revokeObjectURL(inRec.item.downloadUrl);
       }
+      clearTimeout(inRec.retry);
+      inRec.writer?.abort();
       inRec.assembler.clear();
       inRec.blob = null;
       this.incomingByNumericId.delete(inRec.item.numericId);
@@ -534,9 +589,19 @@ export class FileTransferManager {
     const rec = this.incomingByNumericId.get(decoded.numericId);
     if (!rec || rec.item.status !== 'transferring') return;
 
+    if (rec.finishing || rec.assembler.receivedBytes + decoded.payload.byteLength > rec.item.size)
+      return;
+    if (
+      !decoded.payload.byteLength ||
+      (rec.writer && decoded.chunkSeq - rec.assembler.next > 2048)
+    ) {
+      this.cancelTransfer(rec.item.id);
+      return;
+    }
     const accepted = rec.assembler.addChunk(decoded.chunkSeq, decoded.payload);
     if (!accepted) return;
 
+    rec.lastChunk = Date.now();
     rec.item.transferredBytes = rec.assembler.receivedBytes;
 
     const now = performance.now();
@@ -561,6 +626,8 @@ export class FileTransferManager {
       if (rec.item.downloadUrl) {
         URL.revokeObjectURL(rec.item.downloadUrl);
       }
+      clearTimeout(rec.retry);
+      rec.writer?.abort();
       rec.assembler.clear();
       rec.blob = null;
     }
@@ -577,6 +644,24 @@ export class FileTransferManager {
   private handleControlMessage(msg: DataChannelControlMessage): void {
     switch (msg.type) {
       case 'file-offer': {
+        if (
+          !msg.offer ||
+          !Number.isSafeInteger(msg.offer.numericId) ||
+          msg.offer.numericId < 0 ||
+          msg.offer.numericId > 0xffffffff ||
+          typeof msg.offer.transferId !== 'string' ||
+          this.incoming.has(msg.offer.transferId) ||
+          this.outgoing.has(msg.offer.transferId) ||
+          this.incomingByNumericId.has(msg.offer.numericId) ||
+          !Number.isSafeInteger(msg.offer.size) ||
+          msg.offer.size < 0 ||
+          !Number.isSafeInteger(msg.offer.totalChunks) ||
+          msg.offer.totalChunks < 0 ||
+          msg.offer.totalChunks > 0xffffffff ||
+          msg.offer.totalChunks > msg.offer.size ||
+          typeof msg.offer.mimeType !== 'string'
+        )
+          return;
         const safeSize = Math.max(0, Number(msg.offer.size) || 0);
         const safeTotalChunks = Math.max(0, Math.floor(Number(msg.offer.totalChunks) || 0));
         const safeOffer: FileOfferPayload = {
@@ -604,7 +689,11 @@ export class FileTransferManager {
         const rec: IncomingRecord = {
           item,
           offer: safeOffer,
-          assembler: new OrderedChunkAssembler(safeOffer.totalChunks, safeOffer.size),
+          assembler: new OrderedChunkAssembler(
+            safeOffer.totalChunks,
+            safeOffer.size,
+            4 * 1024 * 1024,
+          ),
           completeSignaled: false,
           blob: null,
           startedAt: 0,
@@ -629,10 +718,36 @@ export class FileTransferManager {
         return;
       }
 
+      case 'file-progress':
+      case 'file-resume': {
+        const rec = this.outgoing.get(msg.transferId);
+        if (
+          !rec ||
+          rec.item.status !== 'transferring' ||
+          !Number.isSafeInteger(msg.next) ||
+          msg.next < 0 ||
+          msg.next > Math.ceil(rec.file.size / rec.chunkSize)
+        )
+          return;
+        if (rec.confirmed !== undefined) rec.confirmed = Math.max(rec.confirmed, msg.next);
+        if (
+          msg.type === 'file-resume' &&
+          rec.startedAt > 0 &&
+          !this.sendQueue.includes(msg.transferId)
+        ) {
+          rec.abortController.abort();
+          rec.abortController = new AbortController();
+          rec.startSeq = msg.next;
+          this.sendQueue.unshift(msg.transferId);
+          void this.pumpSendQueue();
+        }
+        return;
+      }
       case 'file-accept': {
         const outRec = this.outgoing.get(msg.transferId);
         if (!outRec || outRec.item.status !== 'offered') return;
         outRec.item.status = 'transferring';
+        if (msg.windowed) outRec.confirmed = 0;
         this.sendQueue.push(msg.transferId);
         this.emitState();
         void this.pumpSendQueue();
@@ -666,6 +781,8 @@ export class FileTransferManager {
         const inRec = this.incoming.get(msg.transferId);
         if (inRec && (inRec.item.status === 'offered' || inRec.item.status === 'transferring')) {
           this.pendingOffers.delete(msg.transferId);
+          clearTimeout(inRec.retry);
+          inRec.writer?.abort();
           inRec.assembler.clear();
           this.incomingByNumericId.delete(inRec.item.numericId);
           inRec.item.status = 'cancelled';
@@ -699,6 +816,8 @@ export class FileTransferManager {
           outRec.item.speedBytesPerSec = 0;
           outRec.item.etaSeconds = 0;
           outRec.item.completedAt = Date.now();
+          if (typeof window !== 'undefined')
+            historyEvent(outRec.item.name, outRec.item.size, 'Terkirim');
           this.callbacks.onStatusAnnouncement(`${outRec.item.name} selesai dikirim.`);
           this.emitState();
         }
@@ -707,10 +826,24 @@ export class FileTransferManager {
     }
   }
 
-  private finalizeIncoming(rec: IncomingRecord): void {
+  private async finalizeIncoming(rec: IncomingRecord): Promise<void> {
+    if (rec.finishing) return;
+    rec.finishing = true;
+    clearTimeout(rec.retry);
     if (rec.item.status !== 'transferring') return;
 
-    const blob = rec.assembler.finalizeBlob(rec.offer.mimeType);
+    let blob = rec.assembler.finalizeBlob(rec.offer.mimeType);
+    if (rec.writer) {
+      try {
+        blob = await rec.writer.finish(blob);
+      } catch {
+        this.failSave(rec);
+        return;
+      }
+      if (this.incoming.get(rec.item.id) !== rec || rec.item.status !== 'transferring') return;
+    }
+    if (typeof window !== 'undefined')
+      historyEvent(rec.item.name, blob.size, rec.writer ? 'Disimpan lokal' : 'Diterima sementara');
     this.incomingByNumericId.delete(rec.item.numericId);
 
     const url = URL.createObjectURL(blob);
@@ -724,7 +857,11 @@ export class FileTransferManager {
     rec.item.completedAt = Date.now();
 
     this.sendControl({ type: 'file-received-ack', transferId: rec.item.id });
-    this.callbacks.onStatusAnnouncement(`${rec.item.name} selesai diterima dan siap disimpan.`);
+    this.callbacks.onStatusAnnouncement(
+      rec.writer
+        ? `${rec.item.name} tersimpan di Local Vault.`
+        : `${rec.item.name} selesai diterima dan siap disimpan.`,
+    );
     this.emitState();
   }
 
@@ -764,12 +901,13 @@ export class FileTransferManager {
     scratchView.setUint32(0, rec.item.numericId >>> 0, false);
 
     // Double-buffered sequential disk read-ahead (4 MiB blocks)
-    let nextReadOffset = Math.min(READ_BLOCK_SIZE, file.size);
+    let seq = rec.startSeq ?? 0;
+    let pushedBytes = Math.min(seq * chunkSize, file.size);
+    const alignedBlock = Math.floor(READ_BLOCK_SIZE / chunkSize) * chunkSize;
+    let nextReadOffset = Math.min(pushedBytes + alignedBlock, file.size);
     let nextBlockPromise: Promise<ArrayBuffer> | null =
-      file.size > 0 ? file.slice(0, nextReadOffset).arrayBuffer() : null;
+      file.size > pushedBytes ? file.slice(pushedBytes, nextReadOffset).arrayBuffer() : null;
 
-    let seq = 0;
-    let pushedBytes = 0;
     const usedChannels = new Set<RTCDataChannel>();
 
     try {
@@ -781,7 +919,7 @@ export class FileTransferManager {
 
         // Kick off next 4 MiB disk read immediately in parallel while sending current block
         if (nextReadOffset < file.size) {
-          const end = Math.min(nextReadOffset + READ_BLOCK_SIZE, file.size);
+          const end = Math.min(nextReadOffset + alignedBlock, file.size);
           nextBlockPromise = file.slice(nextReadOffset, end).arrayBuffer();
           nextReadOffset = end;
         } else {
@@ -796,6 +934,14 @@ export class FileTransferManager {
             return;
           }
 
+          // Bound uncommitted data even when storage is slower than the network.
+          while (
+            rec.confirmed !== undefined &&
+            (seq - rec.confirmed) * chunkSize >= 24 * 1024 * 1024
+          ) {
+            if (abortController.signal.aborted || rec.item.status !== 'transferring') return;
+            await new Promise((resolve) => setTimeout(resolve, 30));
+          }
           // Dynamic Least-Buffered Lane Dispatch across up to 4 parallel RTCPeerConnection pipes
           let targetLane = selectLeastBufferedLane(this.dataChannels, LANE_HIGH_WATER_MARK);
           while (!targetLane) {
@@ -811,9 +957,7 @@ export class FileTransferManager {
           scratch.set(blockBytes.subarray(blockOffset, blockOffset + sliceLen), CHUNK_HEADER_BYTES);
 
           const packet =
-            sliceLen === chunkSize
-              ? scratch
-              : scratch.subarray(0, CHUNK_HEADER_BYTES + sliceLen);
+            sliceLen === chunkSize ? scratch : scratch.subarray(0, CHUNK_HEADER_BYTES + sliceLen);
           targetLane.send(packet);
           usedChannels.add(targetLane);
 
@@ -852,21 +996,11 @@ export class FileTransferManager {
         totalBytes: file.size,
       });
 
-      if (rec.item.status === 'transferring') {
-        rec.item.progress = 100;
-        rec.item.transferredBytes = file.size;
-        rec.item.status = 'completed';
-        rec.item.speedBytesPerSec = 0;
-        rec.item.etaSeconds = 0;
-        rec.item.completedAt = Date.now();
-        this.callbacks.onStatusAnnouncement(`${rec.item.name} selesai dikirim.`);
-        this.emitState();
-      }
+      // Only the receiver can confirm successful assembly and local persistence.
     } catch (err) {
       if (abortController.signal.aborted) return;
       rec.item.status = 'error';
-      rec.item.errorMessage =
-        err instanceof Error ? err.message : 'Gagal mengirim potongan file.';
+      rec.item.errorMessage = err instanceof Error ? err.message : 'Gagal mengirim potongan file.';
       this.sendControl({
         type: 'file-cancel',
         transferId: rec.item.id,
@@ -999,9 +1133,7 @@ export class FileTransferManager {
       const deltaBytes = Math.max(0, item.transferredBytes - rec.lastSampleBytes);
       const instantSpeed = (deltaBytes / windowMs) * 1000;
       item.speedBytesPerSec =
-        item.speedBytesPerSec > 0
-          ? item.speedBytesPerSec * 0.6 + instantSpeed * 0.4
-          : instantSpeed;
+        item.speedBytesPerSec > 0 ? item.speedBytesPerSec * 0.6 + instantSpeed * 0.4 : instantSpeed;
       rec.lastSampleAt = now;
       rec.lastSampleBytes = item.transferredBytes;
     } else if (item.speedBytesPerSec === 0) {
@@ -1010,8 +1142,7 @@ export class FileTransferManager {
     }
 
     const remaining = Math.max(0, item.size - item.transferredBytes);
-    item.etaSeconds =
-      item.speedBytesPerSec > 0 ? remaining / item.speedBytesPerSec : null;
+    item.etaSeconds = item.speedBytesPerSec > 0 ? remaining / item.speedBytesPerSec : null;
   }
 
   private sendControl(msg: DataChannelControlMessage): void {

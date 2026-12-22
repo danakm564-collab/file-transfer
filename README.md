@@ -1,6 +1,34 @@
-# Private Share — Temporary P2P File Sharing
+# Private Share
 
-Aplikasi berbagi file sementara antar **Laptop** dan **HP** (gaya AirDrop / Snapdrop) menggunakan **WebRTC DataChannel** dan **WebSocket Signaling**, tanpa database dan tanpa server penyimpanan file permanen.
+## Mode berbagi
+
+- **Local Share** mengirim langsung melalui WebRTC tanpa login. Penerima menyetujui file, lalu browser menulisnya ke OPFS jika tersedia. Gunakan HTTPS atau localhost. Tanpa OPFS, unduh sebelum sesi berakhir. Saat penyimpanan gagal, periksa ruang kosong dan ulangi transfer. Hapus data situs hanya setelah menyimpan salinan.
+- **Cloud Vault** memakai R2 dan PostgreSQL tanpa login. Batas bawaan 500 MiB per ruang. Pilih 15 menit, 1 jam, 6 jam atau 24 jam sesuai batas server. Pengaturan muncul setelah backend mendukungnya. Jika auto-hapus diaktifkan, penerima mengetuk **Sudah tersimpan** sesudah memeriksa unduhan. Setiap browser memakai satu penanda per ruang. Ini menghitung konfirmasi, bukan identitas terverifikasi. Siapa saja dengan kode ruang bisa mengakses dan menghapus file. Bagikan hanya dengan penerima tepercaya.
+- **Personal Cloud** mengunggah salinan terenkripsi ke akun pengirim dan membuat tautan baca bagi pemilik tautan. Kebijakan organisasi dapat menolak tautan publik. Periksa akun penyedia jika pembuatan tautan gagal setelah unggahan selesai. Penerima tidak perlu akun Private Share. Tanpa konfigurasi OAuth, unduh paket terenkripsi untuk dibagikan manual.
+
+### Penyimpanan dan keamanan
+
+Local Vault hanya tersedia pada browser, profil, dan asal situs yang sama. File lokal bisa hilang jika browser menghapus data situs. Riwayat perangkat mencatat hingga 80 aktivitas dengan nama dan ukuran file. Hapus riwayat dan file lokal secara terpisah. Pratinjau PDF dibatasi pada halaman pertama dan ukuran 50 MiB. Folder dikirim sebagai ZIP berisi file beserta jalurnya.
+
+Pengiriman ke beberapa orang memakai sesi independen. Setelah terhubung, tambahkan hingga tiga penerima lain dan periksa kode verifikasi masing-masing. Kiriman berikutnya masuk ke semua penerima yang sudah terhubung. Jalur tambahan hanya untuk mengirim. Pertahankan halaman selama transfer. Pemulihan potongan hanya berlaku selama sesi masih aktif dengan kanal kontrol yang berfungsi. Jika browser dimatikan, buat sesi baru.
+
+Enkripsi isi file berformat **age** berlaku otomatis untuk Personal Cloud dan dapat diaktifkan untuk unggahan R2. Nama dan ukuran file tetap terlihat. Simpan kunci sebelum meninggalkan mode dan kirim secara terpisah lewat kanal tepercaya. Satu kunci membuka semua file yang dibuat dengan kunci tersebut. Kunci tidak dikirim ke backend. Penerima mengunduh file .age, membuka **Penyimpanan & riwayat**, menempelkan kunci, lalu memilih file untuk didekripsi di browser. Tanpa kunci, file tidak dapat dipulihkan.
+
+### Konfigurasi Personal Cloud
+
+Gunakan Node 22.13+ atau 24 untuk pengembangan dan build. Isi pengenal publik di frontend sesuai `frontend/.env.example`, lalu build ulang. Jangan menaruh client secret di variabel VITE. Gunakan aplikasi OAuth yang terpisah untuk setiap penyedia dan daftarkan origin yang dipakai saat pengujian maupun produksi.
+
+| Penyedia | Variabel | Konfigurasi |
+|---|---|---|
+| Google Drive | VITE_GOOGLE_CLIENT_ID | Aktifkan Drive API, buat klien Web, daftarkan JavaScript origin dan akses drive.file |
+| OneDrive | VITE_MICROSOFT_CLIENT_ID | Aplikasi SPA, akun Microsoft yang didukung, izin delegasi Files.ReadWrite, callback di bawah |
+| Dropbox | VITE_DROPBOX_APP_KEY | App folder, izin files.content.write dan sharing.write, callback di bawah |
+
+Callback OneDrive dan Dropbox memakai URL persis `https://private-share.cure.my.id/oauth.html` atau origin pengujian diikuti `/oauth.html`. Token berlaku di memori tampilan Personal Cloud. Batas unggahan sekali kirim OneDrive 250 MB dan Dropbox 150 MB termasuk enkripsi. Jika perlu, unduh paket lalu gunakan antarmuka penyedia.
+
+### Urutan rilis
+
+Pasang backend lebih dahulu. Migrasi menambahkan kolom delete_after dan tabel vault_receipts. Ruang lama tetap memakai kedaluwarsa biasa. Uji ruang baru, penghapusan setelah jumlah konfirmasi tercapai, dan izin R2 pada origin preview sebelum rilis frontend. Pertahankan aturan siklus hidup bucket sebagai cadangan. Uji login setiap penyedia dengan akun uji yang diizinkan.
 
 ## Struktur Proyek
 
@@ -30,7 +58,7 @@ Aplikasi berbagi file sementara antar **Laptop** dan **HP** (gaya AirDrop / Snap
 
 ## Menjalankan Secara Lokal
 
-Prasyarat: Node.js 20+.
+Gunakan Node.js 24.
 
 ```bash
 npm install
@@ -61,7 +89,7 @@ Pada mode produksi, backend melayani build frontend sekaligus endpoint `/api` da
 
 ### Deploy ke Vercel (Frontend) + Backend Signaling (Render / Railway)
 
-> **Catatan Penting tentang Vercel:** Vercel tidak mendukung WebSocket server persisten (`ws`) pada Serverless Functions. Karena itu, **frontend** di-deploy ke **Vercel** (menggunakan [vercel.json](./vercel.json)), sementara **backend signaling** dijalankan di host Node.js yang mendukung WebSocket (mis. **Render** via [render.yaml](./render.yaml), **Railway**, atau **Fly.io**). File tetap dikirim langsung P2P antar perangkat tanpa melewati server.
+> **Catatan Penting tentang Vercel:** Vercel tidak mendukung WebSocket server persisten (`ws`) pada Serverless Functions. Karena itu, **frontend** di-deploy ke **Vercel** (menggunakan [vercel.json](./vercel.json)), sementara **backend signaling** dijalankan di host Node.js yang mendukung WebSocket (mis. **Render** via [render.yaml](./render.yaml), **Railway**, atau **Fly.io**). Pada Local Share, server signaling hanya mengoordinasikan koneksi.
 
 1. **Deploy Backend Signaling (mis. di Render — gratis):**
    - Hubungkan repo GitHub ini di Render (bisa memakai Blueprint `render.yaml`, atau Web Service dengan Build Command `npm install && npm run build --workspace=backend` dan Start Command `npm run start --workspace=backend`).
@@ -75,7 +103,7 @@ Pada mode produksi, backend melayani build frontend sekaligus endpoint `/api` da
 
 ### Mengaktifkan Mode Hybrid: Cloud Sementara 24 Jam (Neon Postgres + Cloudflare R2 — 500 MB/ruang)
 
-Selain mode **P2P 4 Jalur Langsung**, aplikasi ini mendukung mode **Cloud 24 Jam** agar file tahan *refresh* / *tab reload* di HP dan dapat diunduh ulang kapan saja dalam 24 jam (batas ketat **500 MB per ruang**, otomatis hapus setelah 24 jam).
+Cloud Vault mendukung file sementara yang bisa diunduh selama masa simpan ruang.
 
 1. **Siapkan Database Neon Postgres (Gratis):**
    - Buat project di https://console.neon.tech.

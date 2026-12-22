@@ -7,6 +7,7 @@ import type {
 } from '../vaultService.js';
 
 interface SessionRow {
+  delete_after: number;
   id: string;
   code: string;
   owner_secret_hash: string;
@@ -34,6 +35,7 @@ function mapSession(row: SessionRow): StoredVaultSession {
   return {
     id: row.id,
     code: row.code,
+    deleteAfter: row.delete_after,
     ownerSecretHash: row.owner_secret_hash,
     deviceName: row.device_name,
     quotaBytes: Number(row.quota_bytes),
@@ -78,6 +80,7 @@ export class PostgresVaultRepository implements VaultRepository {
   }
 
   public async createSession(params: {
+    deleteAfter?: number;
     id: string;
     code: string;
     ownerSecretHash: string;
@@ -86,9 +89,9 @@ export class PostgresVaultRepository implements VaultRepository {
     expiresAt: Date;
   }): Promise<StoredVaultSession> {
     const { rows } = await this.pool.query<SessionRow>(
-      `INSERT INTO vault_sessions (id, code, owner_secret_hash, device_name, quota_bytes, used_bytes, expires_at)
-       VALUES ($1, $2, $3, $4, $5, 0, $6)
-       RETURNING id, code, owner_secret_hash, device_name, quota_bytes, used_bytes, created_at, expires_at`,
+      `INSERT INTO vault_sessions (id, code, owner_secret_hash, device_name, quota_bytes, used_bytes, expires_at, delete_after)
+       VALUES ($1, $2, $3, $4, $5, 0, $6, $7)
+       RETURNING id, code, owner_secret_hash, device_name, quota_bytes, used_bytes, created_at, expires_at, delete_after`,
       [
         params.id,
         params.code,
@@ -96,6 +99,7 @@ export class PostgresVaultRepository implements VaultRepository {
         params.deviceName,
         params.quotaBytes,
         params.expiresAt,
+        params.deleteAfter ?? 0,
       ],
     );
     return mapSession(rows[0]);
@@ -106,7 +110,7 @@ export class PostgresVaultRepository implements VaultRepository {
     files: StoredVaultFile[];
   } | null> {
     const sessionRes = await this.pool.query<SessionRow>(
-      `SELECT id, code, owner_secret_hash, device_name, quota_bytes, used_bytes, created_at, expires_at
+      `SELECT id, code, owner_secret_hash, device_name, quota_bytes, used_bytes, created_at, expires_at, delete_after
        FROM vault_sessions
        WHERE code = $1`,
       [code],
@@ -154,7 +158,7 @@ export class PostgresVaultRepository implements VaultRepository {
       await client.query(`SELECT pg_advisory_xact_lock(72409500)`);
 
       const sessionRes = await client.query<SessionRow>(
-        `SELECT id, code, owner_secret_hash, device_name, quota_bytes, used_bytes, created_at, expires_at
+        `SELECT id, code, owner_secret_hash, device_name, quota_bytes, used_bytes, created_at, expires_at, delete_after
          FROM vault_sessions
          WHERE code = $1
          FOR UPDATE`,
@@ -203,10 +207,10 @@ export class PostgresVaultRepository implements VaultRepository {
       const currentUsed = Number(sumRes.rows[0]?.total ?? 0);
 
       if (currentUsed + params.sizeBytes > session.quotaBytes) {
-        await client.query(
-          `UPDATE vault_sessions SET used_bytes = $2 WHERE id = $1`,
-          [session.id, currentUsed],
-        );
+        await client.query(`UPDATE vault_sessions SET used_bytes = $2 WHERE id = $1`, [
+          session.id,
+          currentUsed,
+        ]);
         return {
           ok: false as const,
           reason: 'QUOTA_EXCEEDED' as const,
@@ -245,10 +249,10 @@ export class PostgresVaultRepository implements VaultRepository {
       );
 
       const nextUsed = currentUsed + params.sizeBytes;
-      await client.query(
-        `UPDATE vault_sessions SET used_bytes = $2 WHERE id = $1`,
-        [session.id, nextUsed],
-      );
+      await client.query(`UPDATE vault_sessions SET used_bytes = $2 WHERE id = $1`, [
+        session.id,
+        nextUsed,
+      ]);
 
       return {
         ok: true as const,
@@ -295,12 +299,15 @@ export class PostgresVaultRepository implements VaultRepository {
     });
   }
 
-  public async findFileByCodeAndId(code: string, fileId: string): Promise<{
+  public async findFileByCodeAndId(
+    code: string,
+    fileId: string,
+  ): Promise<{
     session: StoredVaultSession;
     file: StoredVaultFile;
   } | null> {
     const sessionRes = await this.pool.query<SessionRow>(
-      `SELECT id, code, owner_secret_hash, device_name, quota_bytes, used_bytes, created_at, expires_at
+      `SELECT id, code, owner_secret_hash, device_name, quota_bytes, used_bytes, created_at, expires_at, delete_after
        FROM vault_sessions
        WHERE code = $1`,
       [code],
@@ -322,17 +329,38 @@ export class PostgresVaultRepository implements VaultRepository {
     };
   }
 
-  public async deleteFile(code: string, fileId: string): Promise<{
+  public async deleteFile(
+    code: string,
+    fileId: string,
+    receiver?: string,
+  ): Promise<{
     deletedObjectKey: string;
     sessionId: string;
   } | null> {
     return this.withTransaction(async (client) => {
-      const sessionRes = await client.query<{ id: string }>(
-        `SELECT id FROM vault_sessions WHERE code = $1 FOR UPDATE`,
+      const sessionRes = await client.query<{ id: string; delete_after: number }>(
+        `SELECT id, delete_after FROM vault_sessions WHERE code = $1 FOR UPDATE`,
         [code],
       );
       if (sessionRes.rows.length === 0) return null;
       const sessionId = sessionRes.rows[0].id;
+
+      // The session lock serializes receipt counting, quota updates and deletion.
+      if (receiver !== undefined) {
+        const target = sessionRes.rows[0].delete_after;
+        if (!target) return null;
+        await client.query(
+          `INSERT INTO vault_receipts(file_id, receiver)
+           SELECT id, $3 FROM vault_files WHERE id=$1 AND session_id=$2 AND status='ready'
+           ON CONFLICT DO NOTHING`,
+          [fileId, sessionId, receiver],
+        );
+        const receipts = await client.query(
+          'SELECT count(*) AS n FROM vault_receipts WHERE file_id=$1',
+          [fileId],
+        );
+        if (Number(receipts.rows[0].n) < target) return null;
+      }
 
       const delRes = await client.query<{ object_key: string }>(
         `DELETE FROM vault_files
@@ -374,7 +402,10 @@ export class PostgresVaultRepository implements VaultRepository {
     });
   }
 
-  public async purgeExpired(now: Date, staleUploadBefore: Date): Promise<{
+  public async purgeExpired(
+    now: Date,
+    staleUploadBefore: Date,
+  ): Promise<{
     deletedObjectKeys: string[];
     expiredSessionCount: number;
     reclaimedUploadCount: number;

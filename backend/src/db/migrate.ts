@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS vault_files (
 );
 CREATE INDEX IF NOT EXISTS idx_vault_files_session_status ON vault_files (session_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_vault_files_expires_at ON vault_files (expires_at);
+ALTER TABLE vault_sessions ADD COLUMN IF NOT EXISTS delete_after SMALLINT NOT NULL DEFAULT 0 CHECK (delete_after BETWEEN 0 AND 32);
+CREATE TABLE IF NOT EXISTS vault_receipts (
+  file_id TEXT NOT NULL REFERENCES vault_files(id) ON DELETE CASCADE,
+  receiver TEXT NOT NULL,
+  PRIMARY KEY(file_id, receiver)
+);
 `;
 }
 

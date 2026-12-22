@@ -1,12 +1,7 @@
+import { hasStorage } from '../services/localVault';
 import type { FileTransferItem } from '../../../shared/types';
 import { formatBytes, formatEta, formatSpeed } from '../services/fileTransfer';
-import {
-  ArrowDownLeftIcon,
-  ArrowUpRightIcon,
-  CheckIcon,
-  CloseIcon,
-  DownloadIcon,
-} from './Icons';
+import { ArrowDownLeftIcon, ArrowUpRightIcon, CheckIcon, CloseIcon, DownloadIcon } from './Icons';
 
 interface TransferProgressProps {
   items: FileTransferItem[];
@@ -30,7 +25,8 @@ export function TransferProgress({
   }
 
   const downloadableItems = items.filter(
-    (item) => item.direction === 'receive' && item.status === 'completed' && Boolean(item.downloadUrl),
+    (item) =>
+      item.direction === 'receive' && item.status === 'completed' && Boolean(item.downloadUrl),
   );
   const allDownloaded =
     downloadableItems.length > 0 && downloadableItems.every((item) => Boolean(item.downloaded));
@@ -76,9 +72,7 @@ export function TransferProgress({
           const isOffered = item.status === 'offered';
           const isCompleted = item.status === 'completed';
           const isStopped =
-            item.status === 'cancelled' ||
-            item.status === 'rejected' ||
-            item.status === 'error';
+            item.status === 'cancelled' || item.status === 'rejected' || item.status === 'error';
 
           const progressLabel = `${isSending ? 'Mengirim' : 'Menerima'} ${item.name}`;
 
@@ -87,11 +81,7 @@ export function TransferProgress({
               <div className="transfer-top">
                 <div className="transfer-file-info">
                   <div className="transfer-dir-icon" title={isSending ? 'Mengirim' : 'Menerima'}>
-                    {isSending ? (
-                      <ArrowUpRightIcon size={17} />
-                    ) : (
-                      <ArrowDownLeftIcon size={17} />
-                    )}
+                    {isSending ? <ArrowUpRightIcon size={17} /> : <ArrowDownLeftIcon size={17} />}
                   </div>
                   <div className="transfer-name-wrap">
                     <div className="transfer-name" title={item.name}>
@@ -113,7 +103,9 @@ export function TransferProgress({
                         </span>
                         {item.etaSeconds !== null && item.speedBytesPerSec > 0 && (
                           <>
-                            <span className="telemetry-sep" aria-hidden="true">·</span>
+                            <span className="telemetry-sep" aria-hidden="true">
+                              ·
+                            </span>
                             <span>{formatEta(item.etaSeconds)}</span>
                           </>
                         )}
@@ -138,9 +130,7 @@ export function TransferProgress({
               <div className="transfer-bottom">
                 <span
                   className="transfer-status-text"
-                  data-tone={
-                    isCompleted ? 'success' : isStopped ? 'danger' : 'neutral'
-                  }
+                  data-tone={isCompleted ? 'success' : isStopped ? 'danger' : 'neutral'}
                 >
                   {statusText(item)}
                 </span>
@@ -212,8 +202,10 @@ function statusText(item: FileTransferItem): string {
       return item.direction === 'send'
         ? 'Terkirim'
         : item.downloaded
-          ? 'Terunduh'
-          : 'Siap diunduh';
+          ? 'Unduhan dimulai'
+          : hasStorage()
+            ? 'Di Local Vault'
+            : 'Siap diunduh';
     case 'rejected':
       return item.errorMessage || 'Ditolak';
     case 'cancelled':

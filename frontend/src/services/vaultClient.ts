@@ -43,7 +43,10 @@ export function saveDownloadedVaultFileIds(code: string, ids: Iterable<string>):
     if (unique.length === 0) {
       window.localStorage.removeItem(`${DOWNLOADED_VAULT_PREFIX}${normalized}`);
     } else {
-      window.localStorage.setItem(`${DOWNLOADED_VAULT_PREFIX}${normalized}`, JSON.stringify(unique));
+      window.localStorage.setItem(
+        `${DOWNLOADED_VAULT_PREFIX}${normalized}`,
+        JSON.stringify(unique),
+      );
     }
   } catch {
     // Ignore storage restrictions
@@ -132,11 +135,13 @@ export function clearActiveVault(): void {
 
 export async function createVaultSession(
   deviceName: string,
+  hours: number,
+  deleteAfter: number,
 ): Promise<CreateVaultSessionResponse> {
   const res = await fetch(buildApiUrl('/api/vault/sessions'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ deviceName }),
+    body: JSON.stringify({ deviceName, hours, deleteAfter }),
   });
   return parseApiResponse<CreateVaultSessionResponse>(res);
 }
@@ -155,14 +160,11 @@ export async function requestVaultUpload(
     uploadedBy: string;
   },
 ): Promise<PresignUploadResponse> {
-  const res = await fetch(
-    buildApiUrl(`/api/vault/sessions/${encodeURIComponent(code)}/uploads`),
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    },
-  );
+  const res = await fetch(buildApiUrl(`/api/vault/sessions/${encodeURIComponent(code)}/uploads`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
   return parseApiResponse<PresignUploadResponse>(res);
 }
 
@@ -248,10 +250,7 @@ export async function fetchVaultDownloadUrl(
   return parseApiResponse<PresignDownloadResponse>(res);
 }
 
-export async function deleteVaultFile(
-  code: string,
-  fileId: string,
-): Promise<VaultSessionSummary> {
+export async function deleteVaultFile(code: string, fileId: string): Promise<VaultSessionSummary> {
   const res = await fetch(
     buildApiUrl(
       `/api/vault/sessions/${encodeURIComponent(code)}/files/${encodeURIComponent(fileId)}`,
@@ -261,10 +260,7 @@ export async function deleteVaultFile(
   return parseApiResponse<VaultSessionSummary>(res);
 }
 
-export async function deleteVaultSession(
-  code: string,
-  ownerSecret: string,
-): Promise<void> {
+export async function deleteVaultSession(code: string, ownerSecret: string): Promise<void> {
   const res = await fetch(buildApiUrl(`/api/vault/sessions/${encodeURIComponent(code)}`), {
     method: 'DELETE',
     headers: { 'x-owner-secret': ownerSecret },
@@ -533,4 +529,25 @@ export function formatRemainingHours(expiresAtIso: string): string {
   const mins = totalMins % 60;
   if (hours <= 0) return `${mins} mnt`;
   return mins > 0 ? `${hours}j ${mins}m` : `${hours} jam`;
+}
+
+export async function confirmSaved(code: string, fileId: string) {
+  const key = 'private-share:receipt:' + code;
+  const receiver = localStorage.getItem(key) || crypto.randomUUID();
+  localStorage.setItem(key, receiver);
+  const res = await fetch(
+    buildApiUrl(
+      '/api/vault/sessions/' +
+        encodeURIComponent(code) +
+        '/files/' +
+        encodeURIComponent(fileId) +
+        '/saved',
+    ),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ receiver }),
+    },
+  );
+  return parseApiResponse<VaultSessionSummary>(res);
 }
