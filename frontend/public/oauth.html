@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Private Share · Hubungkan akun</title>
+    <style>
+      body {
+        font: 16px system-ui;
+        text-align: center;
+        padding: 12vh 1em;
+        background: #faf6f1;
+        color: #151413;
+      }
+      button {
+        font: inherit;
+        background: #151413;
+        color: white;
+        border: 0;
+        border-radius: 30px;
+        padding: 14px 24px;
+      }
+    </style>
+  </head>
+  <body>
+    <h2>Private Share</h2>
+    <p id="status">Menyiapkan izin akses…</p>
+    <button hidden>Lanjut ke Google Drive</button>
+    <script>
+      const params = new URLSearchParams(location.search),
+        origin = location.origin;
+      history.replaceState({}, '', location.pathname);
+      const send = (data) => {
+        if (window.opener) window.opener.postMessage({ channel: 'ps-login', ...data }, origin);
+        window.close();
+      };
+      const state = params.get('state');
+      if (params.has('google')) {
+        const script = document.createElement('script');
+        script.src = 'https://accounts.google.com/gsi/client';
+        script.onerror = () => send({ state, error: true });
+        script.onload = () => {
+          const client = google.accounts.oauth2.initTokenClient({
+            client_id: params.get('google'),
+            scope: 'https://www.googleapis.com/auth/drive.file',
+            callback: (r) => send({ state, token: r.access_token, error: !!r.error }),
+            error_callback: () => send({ state, error: true }),
+          });
+          const button = document.querySelector('button');
+          document.getElementById('status').textContent =
+            'Izinkan Private Share mengelola file yang kamu buat atau pilih lewat aplikasi.';
+          button.hidden = false;
+          button.onclick = () => client.requestAccessToken();
+        };
+        document.head.appendChild(script);
+      } else send({ state, code: params.get('code'), error: params.has('error') });
+    </script>
+  </body>
+</html>

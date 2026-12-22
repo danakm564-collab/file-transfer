@@ -40,7 +40,7 @@ interface VaultLeftProps {
   busy: boolean;
   lanUrls: string[];
   initialVaultCode: string;
-  onCreateVault: () => void;
+  onCreateVault: (hours: number, deleteAfter: number) => void;
   onOpenVault: (code: string) => void;
 }
 
@@ -54,6 +54,9 @@ export function VaultLeftSheet({
   onCreateVault,
   onOpenVault,
 }: VaultLeftProps) {
+  const [ttl, setTtl] = useState<number>();
+  const [receipts, setReceipts] = useState(0);
+  const hours = Math.min(ttl ?? config.retentionHours, config.retentionHours);
   const [codeInput, setCodeInput] = useState(initialVaultCode);
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [copiedType, setCopiedType] = useState<'link' | 'code' | null>(null);
@@ -120,7 +123,10 @@ export function VaultLeftSheet({
 
   const handleOpenSubmit = (event: FormEvent) => {
     event.preventDefault();
-    const cleaned = codeInput.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    const cleaned = codeInput
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 6);
     if (cleaned.length < 6) return;
     onOpenVault(cleaned);
   };
@@ -141,18 +147,11 @@ export function VaultLeftSheet({
               <div className="vault-code-compact" aria-label={`Kode ruang ${vault.code}`}>
                 {formattedCode}
               </div>
-              <p className="quiet-copy tabular">
-                Otomatis terhapus dalam {remainingLabel || '24 jam'}
-              </p>
+              <p className="quiet-copy tabular">Otomatis terhapus dalam {remainingLabel || '…'}</p>
             </div>
             {qrDataUrl && (
               <div className="qr-frame-compact">
-                <img
-                  src={qrDataUrl}
-                  alt={`QR Code ruang ${vault.code}`}
-                  width={92}
-                  height={92}
-                />
+                <img src={qrDataUrl} alt={`QR Code ruang ${vault.code}`} width={92} height={92} />
               </div>
             )}
           </div>
@@ -205,7 +204,7 @@ export function VaultLeftSheet({
       <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
         {modeSwitch}
         <h2 className="hero-display">
-          Simpan {config.retentionHours} jam
+          Simpan {hours < 1 ? Math.round(hours * 60) + ' menit' : hours + ' jam'}
           <span className="hero-display-muted">kuota {quotaMb} MB</span>
         </h2>
       </div>
@@ -218,11 +217,38 @@ export function VaultLeftSheet({
           </p>
         )}
 
+        {config.supportsRetention && (
+          <div className="ps-fields">
+            <label>
+              Masa simpan
+              <select value={hours} onChange={(e) => setTtl(Number(e.target.value))}>
+                {Array.from(new Set([0.25, 1, 6, 24, config.retentionHours]))
+                  .filter((h) => h <= config.retentionHours)
+                  .map((h) => (
+                    <option key={h} value={h}>
+                      {h < 1 ? Math.round(h * 60) + ' menit' : h + ' jam'}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <label>
+              Hapus setiap file
+              <select value={receipts} onChange={(e) => setReceipts(Number(e.target.value))}>
+                <option value={0}>Saat kedaluwarsa</option>
+                {Array.from({ length: 32 }, (_, i) => (
+                  <option key={i} value={i + 1}>
+                    Setelah {i + 1} konfirmasi
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
         <button
           type="button"
           className="btn obsidian-btn btn-full"
           disabled={!config.enabled || busy}
-          onClick={onCreateVault}
+          onClick={() => onCreateVault(hours, receipts)}
         >
           <CloudIcon size={18} />
           {busy ? 'Menyiapkan Ruang…' : `Buat Ruang ${quotaMb} MB`}
@@ -250,7 +276,12 @@ export function VaultLeftSheet({
             placeholder="Buka kode ruang 6 karakter"
             value={codeInput}
             onChange={(e) =>
-              setCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6))
+              setCodeInput(
+                e.target.value
+                  .toUpperCase()
+                  .replace(/[^A-Z0-9]/g, '')
+                  .slice(0, 6),
+              )
             }
           />
           <button
@@ -285,7 +316,9 @@ export function VaultDock({ config, vault, isOwner, onLeaveOrDelete }: VaultDock
         </div>
         <div style={{ minWidth: 0 }}>
           <h2 className="dock-title">
-            {vault ? `Ruang ${vault.code.slice(0, 3)} ${vault.code.slice(3)}` : `Cloud R2 · ${quotaMb} MB`}
+            {vault
+              ? `Ruang ${vault.code.slice(0, 3)} ${vault.code.slice(3)}`
+              : `Cloud R2 · ${quotaMb} MB`}
           </h2>
           <div className="dock-meta tabular">
             {vault
@@ -296,11 +329,7 @@ export function VaultDock({ config, vault, isOwner, onLeaveOrDelete }: VaultDock
       </div>
 
       {vault ? (
-        <button
-          type="button"
-          className="btn btn-dock-danger"
-          onClick={onLeaveOrDelete}
-        >
+        <button type="button" className="btn btn-dock-danger" onClick={onLeaveOrDelete}>
           <PowerIcon size={15} />
           {isOwner ? 'Hapus' : 'Keluar'}
         </button>
@@ -352,16 +381,15 @@ export function VaultRightSlate({
       <section
         className="porcelain-slate"
         data-idle-desktop-only="true"
-        aria-label="Ringkasan Cloud Sementara 24 Jam"
+        aria-label="Ringkasan Cloud Vault"
       >
         <div className="idle-slate-body">
           <div className="idle-stage-hero">
             <div className="idle-hero-copy">
               <h3 className="section-heading">Tahan refresh & tutup halaman</h3>
               <p className="quiet-copy">
-                File diunggah langsung ke Cloudflare R2 dengan kuota {quotaMb} MB per ruang, aman
-                saat HP membuka galeri atau ganti aplikasi, lalu otomatis terhapus setelah{' '}
-                {config.retentionHours} jam.
+                Kuota {quotaMb} MB per ruang. Tunggu unggahan selesai sebelum menutup browser. Masa
+                simpan maksimal {config.retentionHours} jam.
               </p>
             </div>
           </div>
@@ -370,7 +398,7 @@ export function VaultRightSlate({
             <div className="idle-optical-disc" aria-hidden="true" />
             <div className="idle-optical-veil" aria-hidden="true" />
             <span className="idle-optical-caption">
-              Kirim sekarang, unduh kapan saja lewat kode 6 karakter atau QR selama{' '}
+              Kirim sekarang, unduh kapan saja lewat kode 6 karakter atau QR hingga{' '}
               {config.retentionHours} jam.
             </span>
           </div>
@@ -448,7 +476,9 @@ export function VaultRightSlate({
                           </span>
                           {up.etaSeconds !== null && up.speedBytesPerSec > 0 && (
                             <>
-                              <span className="telemetry-sep" aria-hidden="true">·</span>
+                              <span className="telemetry-sep" aria-hidden="true">
+                                ·
+                              </span>
                               <span>{formatEta(up.etaSeconds)}</span>
                             </>
                           )}
@@ -513,34 +543,35 @@ export function VaultRightSlate({
             File Tersimpan ({vault.files.length})
           </h2>
 
-          {vault.files.length > 0 && (() => {
-            const allDownloaded = vault.files.every((f) => downloadedIds.has(f.id));
-            return (
-              <button
-                type="button"
-                className={`btn btn-sm ${allDownloaded ? 'btn-downloaded' : 'btn-glass'}`}
-                disabled={Boolean(bulkDownloading) || Boolean(downloadingId)}
-                onClick={onDownloadAll}
-              >
-                {bulkDownloading ? (
-                  <>
-                    <DownloadIcon size={15} />
-                    Mengunduh {bulkDownloading.current}/{bulkDownloading.total}…
-                  </>
-                ) : allDownloaded ? (
-                  <>
-                    <CheckIcon size={15} />
-                    Semua Terunduh
-                  </>
-                ) : (
-                  <>
-                    <DownloadIcon size={15} />
-                    Unduh Semua ({vault.files.length})
-                  </>
-                )}
-              </button>
-            );
-          })()}
+          {vault.files.length > 0 &&
+            (() => {
+              const allDownloaded = vault.files.every((f) => downloadedIds.has(f.id));
+              return (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${allDownloaded ? 'btn-downloaded' : 'btn-glass'}`}
+                  disabled={Boolean(bulkDownloading) || Boolean(downloadingId)}
+                  onClick={onDownloadAll}
+                >
+                  {bulkDownloading ? (
+                    <>
+                      <DownloadIcon size={15} />
+                      Mengunduh {bulkDownloading.current}/{bulkDownloading.total}…
+                    </>
+                  ) : allDownloaded ? (
+                    <>
+                      <CheckIcon size={15} />
+                      Semua Unduh lagi
+                    </>
+                  ) : (
+                    <>
+                      <DownloadIcon size={15} />
+                      Unduh Semua ({vault.files.length})
+                    </>
+                  )}
+                </button>
+              );
+            })()}
         </div>
 
         {vault.files.length === 0 ? (
@@ -567,7 +598,9 @@ export function VaultRightSlate({
                         </div>
                         <div className="transfer-meta tabular">
                           <span>{formatBytes(file.sizeBytes)}</span>
-                          <span className="telemetry-sep" aria-hidden="true">·</span>
+                          <span className="telemetry-sep" aria-hidden="true">
+                            ·
+                          </span>
                           <span>Dari {file.uploadedBy}</span>
                         </div>
                       </div>
@@ -595,7 +628,7 @@ export function VaultRightSlate({
                         ) : isDownloaded ? (
                           <>
                             <CheckIcon size={15} />
-                            Terunduh
+                            Unduh lagi
                           </>
                         ) : (
                           <>

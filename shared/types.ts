@@ -10,12 +10,7 @@ export interface DeviceInfo {
 }
 
 export type SessionPhase =
-  | 'idle'
-  | 'waiting-peer'
-  | 'awaiting-approval'
-  | 'connecting-p2p'
-  | 'connected'
-  | 'ended';
+  'idle' | 'waiting-peer' | 'awaiting-approval' | 'connecting-p2p' | 'connected' | 'ended';
 
 export type TransportRoute = 'unknown' | 'direct-p2p' | 'relay';
 
@@ -39,6 +34,7 @@ export interface NetworkInfoResponse {
 }
 
 export interface CloudVaultConfig {
+  supportsRetention?: boolean;
   enabled: boolean;
   quotaBytes: number;
   retentionHours: number;
@@ -55,7 +51,7 @@ export interface AppConfigResponse {
 // Hybrid Cloud Vault Types (Cloudflare R2 + Neon Postgres, 500 MB / 24h)
 // ============================================================================
 
-export type ShareMode = 'p2p' | 'vault';
+export type ShareMode = 'p2p' | 'vault' | 'personal';
 
 export interface VaultFileRecord {
   id: string;
@@ -69,6 +65,7 @@ export interface VaultFileRecord {
 }
 
 export interface VaultSessionSummary {
+  deleteAfter?: number;
   code: string;
   deviceName: string;
   quotaBytes: number;
@@ -263,8 +260,10 @@ export type DataChannelControlMessage =
     }
   | {
       type: 'file-accept';
+      windowed?: boolean;
       transferId: string;
     }
+  | { type: 'file-progress' | 'file-resume'; transferId: string; next: number }
   | {
       type: 'file-reject';
       transferId: string;
@@ -288,12 +287,7 @@ export type DataChannelControlMessage =
 export type TransferDirection = 'send' | 'receive';
 
 export type TransferStatus =
-  | 'offered'
-  | 'transferring'
-  | 'completed'
-  | 'cancelled'
-  | 'rejected'
-  | 'error';
+  'offered' | 'transferring' | 'completed' | 'cancelled' | 'rejected' | 'error';
 
 export interface FileTransferItem {
   id: string;

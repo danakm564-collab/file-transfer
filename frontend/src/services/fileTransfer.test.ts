@@ -200,3 +200,61 @@ test('FileTransferManager.triggerDownload marks received file as downloaded and 
     manager.reset();
   }
 });
+
+test('sender waits for a receiver acknowledgement and resends only the missing suffix', async () => {
+  let status = '';
+  const messages: Array<{ type: string; offer?: { transferId: string } }> = [];
+  const packets: number[] = [];
+  const manager = new FileTransferManager({
+    onTransfersChange: (items) => {
+      status = items[0]?.status;
+    },
+    onPendingOffersChange: () => {},
+    onStatusAnnouncement: () => {},
+  });
+  const ctrl = { readyState: 'open', send: (text: string) => messages.push(JSON.parse(text)) };
+  const data = {
+    readyState: 'open',
+    bufferedAmount: 0,
+    send: (bytes: Uint8Array) => packets.push(new DataView(bytes.buffer).getUint32(4)),
+  };
+  manager.attachChannels(
+    ctrl as unknown as RTCDataChannel,
+    [data as unknown as RTCDataChannel],
+    65536,
+  );
+  manager.offerFiles([new File([new Uint8Array(155000)], 'test.bin')]);
+  const transferId = messages[0].offer!.transferId;
+  const send = (type: string, next?: number) =>
+    manager.handleControlRaw(JSON.stringify({ type, transferId, next }));
+  send('file-accept');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(packets, [0, 1, 2]);
+  assert.equal(status, 'transferring');
+  send('file-resume', 1);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(packets, [0, 1, 2, 1, 2]);
+  send('file-received-ack');
+  assert.equal(status, 'completed');
+});
+
+test('age encrypted file opens with the intended key and rejects another identity', async () => {
+  const { seal, newKey, unseal } = await import('./packages.js');
+  const key = await newKey();
+  const f = new File(['file pribadi'], 'contoh.txt');
+  const locked = await seal(f, key);
+  assert.equal(locked.name, 'contoh.txt.age');
+  assert.equal(await (await unseal(locked, key)).text(), await f.text());
+  await assert.rejects(async () => unseal(locked, await newKey()));
+});
+
+test('directory ZIP preserves the nested path', async () => {
+  const { zipFolder } = await import('./packages.js');
+  const { ZipReader, BlobReader } = await import('@zip.js/zip.js');
+  const file = new File(['test'], 'file.txt');
+  Object.defineProperty(file, 'webkitRelativePath', { value: 'root/photos/file.txt' });
+  const archive = await zipFolder([file]);
+  const reader = new ZipReader(new BlobReader(archive));
+  assert.equal((await reader.getEntries())[0].filename, 'root/photos/file.txt');
+  await reader.close();
+});

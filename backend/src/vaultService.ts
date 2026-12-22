@@ -24,6 +24,7 @@ export const DEFAULT_VAULT_GLOBAL_MAX_BYTES = 9_500_000_000; // 9.5 GB decimal â
 export const DEFAULT_VAULT_RETENTION_HOURS = 24;
 
 export interface StoredVaultSession {
+  deleteAfter?: number;
   id: string;
   code: string;
   ownerSecretHash: string;
@@ -56,6 +57,7 @@ export interface ReserveUploadResult {
 
 export interface VaultRepository {
   createSession(params: {
+    deleteAfter?: number;
     id: string;
     code: string;
     ownerSecretHash: string;
@@ -94,16 +96,26 @@ export interface VaultRepository {
     fileId: string;
     verifiedSizeBytes: number;
   }): Promise<StoredVaultFile | null>;
-  findFileByCodeAndId(code: string, fileId: string): Promise<{
+  findFileByCodeAndId(
+    code: string,
+    fileId: string,
+  ): Promise<{
     session: StoredVaultSession;
     file: StoredVaultFile;
   } | null>;
-  deleteFile(code: string, fileId: string): Promise<{
+  deleteFile(
+    code: string,
+    fileId: string,
+    receiver?: string,
+  ): Promise<{
     deletedObjectKey: string;
     sessionId: string;
   } | null>;
   deleteSessionById(sessionId: string): Promise<string[]>;
-  purgeExpired(now: Date, staleUploadBefore: Date): Promise<{
+  purgeExpired(
+    now: Date,
+    staleUploadBefore: Date,
+  ): Promise<{
     deletedObjectKeys: string[];
     expiredSessionCount: number;
     reclaimedUploadCount: number;
@@ -130,7 +142,10 @@ export class VaultServiceError extends Error {
 }
 
 export function normalizeVaultCode(raw: string): string {
-  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, CODE_LENGTH);
+  return raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, CODE_LENGTH);
 }
 
 export function sanitizeVaultFileName(raw: string): string {
@@ -142,7 +157,10 @@ export function sanitizeVaultFileName(raw: string): string {
 }
 
 export function sanitizeDeviceLabel(raw?: string): string {
-  const cleaned = (raw ?? '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 48);
+  const cleaned = (raw ?? '')
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .trim()
+    .slice(0, 48);
   return cleaned || 'Perangkat';
 }
 
@@ -179,10 +197,28 @@ export class VaultService {
     return this.repo.getGlobalUsedBytes();
   }
 
-  public async createSession(deviceName?: string, now = new Date()): Promise<CreateVaultSessionResponse> {
+  public async createSession(
+    deviceName?: string,
+    now = new Date(),
+    options: { hours?: number; deleteAfter?: number } = {},
+  ): Promise<CreateVaultSessionResponse> {
     const ownerSecret = crypto.randomBytes(24).toString('hex');
     const ownerSecretHash = hashSecret(ownerSecret);
-    const expiresAt = new Date(now.getTime() + this.retentionHours * 60 * 60 * 1000);
+    const { hours = this.retentionHours, deleteAfter = 0 } = options;
+    if (
+      (hours !== this.retentionHours && ![0.25, 1, 6, 24].includes(hours)) ||
+      hours > this.retentionHours ||
+      !Number.isInteger(deleteAfter) ||
+      deleteAfter < 0 ||
+      deleteAfter > 32
+    ) {
+      throw new VaultServiceError(
+        400,
+        'INVALID_INPUT',
+        'Masa simpan atau jumlah penerima tidak valid.',
+      );
+    }
+    const expiresAt = new Date(now.getTime() + hours * 60 * 60 * 1000);
     const safeName = sanitizeDeviceLabel(deviceName);
 
     for (let attempt = 0; attempt < 10; attempt++) {
@@ -193,6 +229,7 @@ export class VaultService {
           id,
           code,
           ownerSecretHash,
+          deleteAfter,
           deviceName: safeName,
           quotaBytes: this.quotaBytes,
           expiresAt,
@@ -216,18 +253,30 @@ export class VaultService {
   public async getSession(rawCode: string, now = new Date()): Promise<VaultSessionSummary> {
     const code = normalizeVaultCode(rawCode);
     if (code.length < CODE_LENGTH) {
-      throw new VaultServiceError(400, 'INVALID_INPUT', 'Kode ruang harus terdiri dari 6 karakter.');
+      throw new VaultServiceError(
+        400,
+        'INVALID_INPUT',
+        'Kode ruang harus terdiri dari 6 karakter.',
+      );
     }
 
     const found = await this.repo.findSessionWithFilesByCode(code);
     if (!found) {
-      throw new VaultServiceError(404, 'SESSION_NOT_FOUND', 'Ruang penyimpanan tidak ditemukan atau sudah dihapus.');
+      throw new VaultServiceError(
+        404,
+        'SESSION_NOT_FOUND',
+        'Ruang penyimpanan tidak ditemukan atau sudah dihapus.',
+      );
     }
 
     if (found.session.expiresAt.getTime() <= now.getTime()) {
       const keys = await this.repo.deleteSessionById(found.session.id);
       await this.safeDeleteObjects(keys);
-      throw new VaultServiceError(410, 'SESSION_EXPIRED', 'Ruang penyimpanan sudah melewati batas 24 jam dan otomatis dihapus.');
+      throw new VaultServiceError(
+        410,
+        'SESSION_EXPIRED',
+        'Ruang penyimpanan sudah melewati batas 24 jam dan otomatis dihapus.',
+      );
     }
 
     const readyFiles = found.files.filter((f) => f.status === 'ready');
@@ -291,7 +340,11 @@ export class VaultService {
         throw new VaultServiceError(404, 'SESSION_NOT_FOUND', 'Ruang penyimpanan tidak ditemukan.');
       }
       if (reserved.reason === 'EXPIRED') {
-        throw new VaultServiceError(410, 'SESSION_EXPIRED', 'Ruang penyimpanan sudah kedaluwarsa (24 jam).');
+        throw new VaultServiceError(
+          410,
+          'SESSION_EXPIRED',
+          'Ruang penyimpanan sudah kedaluwarsa (24 jam).',
+        );
       }
       if (reserved.reason === 'GLOBAL_STORAGE_FULL') {
         throw new VaultServiceError(
@@ -394,7 +447,11 @@ export class VaultService {
         throw new VaultServiceError(404, 'SESSION_NOT_FOUND', 'Ruang penyimpanan tidak ditemukan.');
       }
       if (reserved.reason === 'EXPIRED') {
-        throw new VaultServiceError(410, 'SESSION_EXPIRED', 'Ruang penyimpanan sudah kedaluwarsa (24 jam).');
+        throw new VaultServiceError(
+          410,
+          'SESSION_EXPIRED',
+          'Ruang penyimpanan sudah kedaluwarsa (24 jam).',
+        );
       }
       if (reserved.reason === 'GLOBAL_STORAGE_FULL') {
         throw new VaultServiceError(
@@ -481,7 +538,11 @@ export class VaultService {
     }
 
     if (!uploadId || !Array.isArray(parts) || parts.length === 0) {
-      throw new VaultServiceError(400, 'INVALID_INPUT', 'Daftar bagian upload multipart tidak lengkap.');
+      throw new VaultServiceError(
+        400,
+        'INVALID_INPUT',
+        'Daftar bagian upload multipart tidak lengkap.',
+      );
     }
 
     await this.storage.completeMultipartUpload({
@@ -570,7 +631,11 @@ export class VaultService {
     const code = normalizeVaultCode(rawCode);
     const found = await this.repo.findFileByCodeAndId(code, fileId);
     if (!found || found.file.status !== 'ready') {
-      throw new VaultServiceError(404, 'FILE_NOT_FOUND', 'File tidak ditemukan atau belum selesai diunggah.');
+      throw new VaultServiceError(
+        404,
+        'FILE_NOT_FOUND',
+        'File tidak ditemukan atau belum selesai diunggah.',
+      );
     }
 
     if (found.session.expiresAt.getTime() <= now.getTime()) {
@@ -579,18 +644,32 @@ export class VaultService {
       throw new VaultServiceError(410, 'SESSION_EXPIRED', 'Ruang penyimpanan sudah kedaluwarsa.');
     }
 
+    const expiresInSeconds = Math.min(
+      DOWNLOAD_URL_EXPIRES_SEC,
+      Math.max(1, Math.floor((found.session.expiresAt.getTime() - now.getTime()) / 1000)),
+    );
     const downloadUrl = await this.storage.createPresignedDownloadUrl({
       objectKey: found.file.objectKey,
       fileName: found.file.fileName,
-      expiresInSeconds: DOWNLOAD_URL_EXPIRES_SEC,
+      expiresInSeconds,
     });
 
     return {
       downloadUrl,
       fileName: found.file.fileName,
       sizeBytes: found.file.sizeBytes,
-      expiresInSeconds: DOWNLOAD_URL_EXPIRES_SEC,
+      expiresInSeconds,
     };
+  }
+
+  public async confirmSaved(rawCode: string, fileId: string, receiver: unknown) {
+    if (typeof receiver !== 'string' || !/^[a-f0-9-]{36}$/i.test(receiver)) {
+      throw new VaultServiceError(400, 'INVALID_INPUT', 'Konfirmasi perangkat tidak valid.');
+    }
+    const code = normalizeVaultCode(rawCode);
+    const removed = await this.repo.deleteFile(code, fileId, hashSecret(receiver));
+    if (removed) await this.safeDeleteObjects([removed.deletedObjectKey]);
+    return this.getSession(code);
   }
 
   public async deleteFile(
@@ -667,6 +746,7 @@ export class VaultService {
     const usedBytes = Math.max(0, session.usedBytes);
     return {
       code: session.code,
+      deleteAfter: session.deleteAfter ?? 0,
       deviceName: session.deviceName,
       quotaBytes: session.quotaBytes,
       usedBytes,

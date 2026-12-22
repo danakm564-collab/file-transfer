@@ -67,7 +67,8 @@ class InMemoryVaultRepo implements VaultRepository {
   > {
     const session = Array.from(this.sessions.values()).find((s) => s.code === params.code);
     if (!session) return { ok: false, reason: 'NOT_FOUND' };
-    if (session.expiresAt.getTime() <= params.now.getTime()) return { ok: false, reason: 'EXPIRED' };
+    if (session.expiresAt.getTime() <= params.now.getTime())
+      return { ok: false, reason: 'EXPIRED' };
 
     const reclaimedObjectKeys: string[] = [];
     for (const [fid, f] of this.files.entries()) {
@@ -226,10 +227,7 @@ class FakeR2Storage implements ObjectStorageClient {
     return `https://r2.test/part/${encodeURIComponent(params.objectKey)}/${params.partNumber}`;
   }
 
-  async completeMultipartUpload(params: {
-    objectKey: string;
-    uploadId: string;
-  }): Promise<void> {
+  async completeMultipartUpload(params: { objectKey: string; uploadId: string }): Promise<void> {
     const mp = this.multipartUploads.get(params.uploadId);
     if (!mp) throw new Error('Unknown multipart upload');
     this.objects.set(params.objectKey, mp.expectedBytes);
@@ -293,7 +291,8 @@ test('enforces strict 500 MB per-session quota and releases quota on file delete
         fileName: 'too-big.zip',
         sizeBytes: mb200 + 1,
       }),
-    (err: unknown) => err instanceof VaultServiceError && err.code === 'QUOTA_EXCEEDED' && err.statusCode === 413,
+    (err: unknown) =>
+      err instanceof VaultServiceError && err.code === 'QUOTA_EXCEEDED' && err.statusCode === 413,
   );
 
   // Deleting file 1 removes object from R2 and restores full 500 MB quota
@@ -429,4 +428,22 @@ test('supports parallel multipart upload creation, completion, and abort cleanup
   const afterAbort = await svc.abortMultipartUpload(created.session.code, mp2.fileId, mp2.uploadId);
   assert.ok(r2.abortedUploads.includes(mp2.uploadId));
   assert.equal(afterAbort.usedBytes, size20Mb);
+});
+
+test('allows short vault lifetimes, validates receipt targets and honors server retention', async () => {
+  const svc = new VaultService(new InMemoryVaultRepo(), new FakeR2Storage(), { retentionHours: 6 });
+  const now = new Date();
+  const result = await svc.createSession('HP', now, { hours: 0.25 });
+  assert.equal(Date.parse(result.session.expiresAt) - now.getTime(), 900000);
+  assert.equal(result.session.deleteAfter, 0);
+  for (const invalid of [
+    { hours: 24 },
+    { hours: -1 },
+    { hours: 0 },
+    { deleteAfter: -1 },
+    { deleteAfter: 0.5 },
+    { deleteAfter: 33 },
+  ])
+    await assert.rejects(svc.createSession('HP', now, invalid), VaultServiceError);
+  await assert.rejects(svc.confirmSaved(result.session.code, 'file', ''), VaultServiceError);
 });

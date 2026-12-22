@@ -85,9 +85,11 @@ export function createVaultRouter(getVaultService: () => VaultService | null): R
     const svc = requireService(res);
     if (!svc) return;
     try {
-      const deviceName =
-        typeof req.body?.deviceName === 'string' ? req.body.deviceName : undefined;
-      const result = await svc.createSession(deviceName);
+      const deviceName = typeof req.body?.deviceName === 'string' ? req.body.deviceName : undefined;
+      const result = await svc.createSession(deviceName, new Date(), {
+        hours: req.body?.hours,
+        deleteAfter: req.body?.deleteAfter,
+      });
       res.status(201).json(result);
     } catch (err) {
       handleError(res, err);
@@ -133,30 +135,34 @@ export function createVaultRouter(getVaultService: () => VaultService | null): R
   });
 
   // Reserve quota & create 4-parallel S3 Multipart Upload presigned part URLs for large files (>16 MB)
-  router.post('/sessions/:code/uploads/multipart', limitUpload, async (req: Request, res: Response) => {
-    const svc = requireService(res);
-    if (!svc) return;
-    try {
-      const { fileName, mimeType, sizeBytes, uploadedBy } = req.body ?? {};
-      if (typeof fileName !== 'string' || typeof sizeBytes !== 'number') {
-        res.status(400).json({
-          code: 'INVALID_INPUT',
-          message: 'Nama file dan ukuran file wajib diisi.',
-        });
-        return;
-      }
+  router.post(
+    '/sessions/:code/uploads/multipart',
+    limitUpload,
+    async (req: Request, res: Response) => {
+      const svc = requireService(res);
+      if (!svc) return;
+      try {
+        const { fileName, mimeType, sizeBytes, uploadedBy } = req.body ?? {};
+        if (typeof fileName !== 'string' || typeof sizeBytes !== 'number') {
+          res.status(400).json({
+            code: 'INVALID_INPUT',
+            message: 'Nama file dan ukuran file wajib diisi.',
+          });
+          return;
+        }
 
-      const result = await svc.requestMultipartUpload(String(req.params.code ?? ''), {
-        fileName,
-        mimeType: typeof mimeType === 'string' ? mimeType : undefined,
-        sizeBytes,
-        uploadedBy: typeof uploadedBy === 'string' ? uploadedBy : undefined,
-      });
-      res.status(201).json(result);
-    } catch (err) {
-      handleError(res, err);
-    }
-  });
+        const result = await svc.requestMultipartUpload(String(req.params.code ?? ''), {
+          fileName,
+          mimeType: typeof mimeType === 'string' ? mimeType : undefined,
+          sizeBytes,
+          uploadedBy: typeof uploadedBy === 'string' ? uploadedBy : undefined,
+        });
+        res.status(201).json(result);
+      } catch (err) {
+        handleError(res, err);
+      }
+    },
+  );
 
   // Finalize S3 Multipart Upload on Cloudflare R2 and verify exact size
   router.post(
@@ -222,19 +228,43 @@ export function createVaultRouter(getVaultService: () => VaultService | null): R
   });
 
   // Generate direct Cloudflare R2 Presigned GET URL ($0 egress)
-  router.get('/sessions/:code/files/:fileId/download', limitRead, async (req: Request, res: Response) => {
-    const svc = requireService(res);
-    if (!svc) return;
-    try {
-      const result = await svc.getDownloadUrl(
-        String(req.params.code ?? ''),
-        String(req.params.fileId ?? ''),
-      );
-      res.json(result);
-    } catch (err) {
-      handleError(res, err);
-    }
-  });
+  router.get(
+    '/sessions/:code/files/:fileId/download',
+    limitRead,
+    async (req: Request, res: Response) => {
+      const svc = requireService(res);
+      if (!svc) return;
+      try {
+        const result = await svc.getDownloadUrl(
+          String(req.params.code ?? ''),
+          String(req.params.fileId ?? ''),
+        );
+        res.json(result);
+      } catch (err) {
+        handleError(res, err);
+      }
+    },
+  );
+
+  router.post(
+    '/sessions/:code/files/:fileId/saved',
+    limitRead,
+    async (req: Request, res: Response) => {
+      const svc = requireService(res);
+      if (!svc) return;
+      try {
+        res.json(
+          await svc.confirmSaved(
+            String(req.params.code),
+            String(req.params.fileId),
+            req.body?.receiver,
+          ),
+        );
+      } catch (err) {
+        handleError(res, err);
+      }
+    },
+  );
 
   // Delete single file from R2 and immediately release session quota
   router.delete('/sessions/:code/files/:fileId', async (req: Request, res: Response) => {

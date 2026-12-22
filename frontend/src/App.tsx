@@ -1,3 +1,8 @@
+import { Library, KeyControl, Personal, SendExtras, useAwake } from './components/Storage';
+import { ExtraReceiver } from './components/ExtraReceiver';
+import { hasStorage, historyEvent } from './services/localVault';
+import { seal } from './services/packages';
+import { VaultApiError, confirmSaved } from './services/vaultClient';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CloudVaultConfig,
@@ -16,18 +21,12 @@ import { FilePicker } from './components/FilePicker';
 import {
   AlertIcon,
   CloseIcon,
-  CloudIcon,
   DeviceKindIcon,
   EditIcon,
   FileIcon,
   ShareLogoIcon,
-  ShieldCheckIcon,
 } from './components/Icons';
-import {
-  PairingLeftSheet,
-  PairingRightSlate,
-  usePairingState,
-} from './components/PairingView';
+import { PairingLeftSheet, PairingRightSlate, usePairingState } from './components/PairingView';
 import { ReceiveModal } from './components/ReceiveModal';
 import { TransferProgress } from './components/TransferProgress';
 import {
@@ -80,11 +79,17 @@ function readInitialUrlParams(): {
 } {
   const params = new URLSearchParams(window.location.search);
   const rawJoin = params.get('join') ?? '';
-  const joinCode = rawJoin.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  const joinCode = rawJoin
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
   const joinToken = params.get('token') ?? undefined;
 
   const rawVault = params.get('vault') ?? '';
-  const vaultCode = rawVault.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  const vaultCode = rawVault
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
 
   if (joinCode || joinToken || vaultCode) {
     window.history.replaceState({}, document.title, window.location.pathname);
@@ -93,6 +98,11 @@ function readInitialUrlParams(): {
 }
 
 export function App() {
+  const targets = useRef(new Map<number, FileTransferManager>());
+  const [receivers, setReceivers] = useState<{ id: number; name: string }[]>([]);
+  const [encrypt, setEncrypt] = useState(false);
+  const [key, setKey] = useState('');
+  const [full, setFull] = useState(false);
   const detected = useMemo(() => detectLocalDevice(), []);
   const initialParams = useMemo(() => readInitialUrlParams(), []);
   const savedVault = useMemo(() => loadActiveVault(), []);
@@ -332,7 +342,7 @@ export function App() {
 
   // Auto-open or restore Cloud Vault (anti-restart recovery after mobile tab reload!)
   useEffect(() => {
-    if (!cloudVaultConfig.enabled || restoredVaultRef.current) return;
+    if (!cloudVaultConfig.enabled || restoredVaultRef.current || shareMode !== 'vault') return;
     if (initialParams.joinCode.length === 6) return;
 
     const targetCode = initialParams.vaultCode || savedVault?.code || '';
@@ -361,7 +371,13 @@ export function App() {
       .finally(() => {
         setVaultBusy(false);
       });
-  }, [cloudVaultConfig.enabled, initialParams.joinCode, initialParams.vaultCode, savedVault]);
+  }, [
+    cloudVaultConfig.enabled,
+    initialParams.joinCode,
+    initialParams.vaultCode,
+    savedVault,
+    shareMode,
+  ]);
 
   // Lightweight polling to keep Laptop & HP file lists synced inside an active Cloud Vault
   useEffect(() => {
@@ -373,7 +389,8 @@ export function App() {
         .then((summary) => {
           setVault(summary);
         })
-        .catch(() => {
+        .catch((err) => {
+          if (!(err instanceof VaultApiError) || ![404, 410].includes(err.status)) return;
           // Session may have been deleted or expired
           clearActiveVault();
           setVault(null);
@@ -423,12 +440,19 @@ export function App() {
   }, []);
 
   const handleEndSession = useCallback(() => {
+    setReceivers([]);
     connectionRef.current?.endSession();
   }, []);
 
-  const handleFilesSelected = useCallback((files: File[]) => {
-    transferRef.current?.offerFiles(files);
-  }, []);
+  const handleFilesSelected = useCallback(
+    (files: File[]) => {
+      if (phase === 'connected') transferRef.current?.offerFiles(files);
+      else if (!targets.current.size)
+        setNoticeMessage('Tunggu penerima terhubung sebelum mengirim.');
+      for (const target of targets.current.values()) target.offerFiles(files);
+    },
+    [phase],
+  );
 
   const handleCancelTransfer = useCallback((id: string) => {
     transferRef.current?.cancelTransfer(id);
@@ -440,7 +464,8 @@ export function App() {
 
   const executeP2PDownloadAll = useCallback(async () => {
     const downloadable = transfers.filter(
-      (item) => item.direction === 'receive' && item.status === 'completed' && Boolean(item.downloadUrl),
+      (item) =>
+        item.direction === 'receive' && item.status === 'completed' && Boolean(item.downloadUrl),
     );
     if (downloadable.length === 0) return;
 
@@ -487,26 +512,33 @@ export function App() {
   // Cloud Vault (R2 500 MB / 24h) Handlers
   // ============================================================================
 
-  const handleCreateVault = useCallback(async () => {
-    setErrorMessage(null);
-    setNoticeMessage(null);
-    setVaultBusy(true);
-    try {
-      const created = await createVaultSession(deviceName.trim() || detected.name);
-      setVault(created.session);
-      setVaultOwnerSecret(created.ownerSecret);
-      saveActiveVault({
-        code: created.session.code,
-        ownerSecret: created.ownerSecret,
-        expiresAt: created.session.expiresAt,
-      });
-      setLiveAnnouncement(`Ruang sementara ${created.session.code} siap digunakan.`);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Gagal membuat ruang sementara.');
-    } finally {
-      setVaultBusy(false);
-    }
-  }, [deviceName, detected.name]);
+  const handleCreateVault = useCallback(
+    async (hours: number, deleteAfter: number) => {
+      setErrorMessage(null);
+      setNoticeMessage(null);
+      setVaultBusy(true);
+      try {
+        const created = await createVaultSession(
+          deviceName.trim() || detected.name,
+          hours,
+          deleteAfter,
+        );
+        setVault(created.session);
+        setVaultOwnerSecret(created.ownerSecret);
+        saveActiveVault({
+          code: created.session.code,
+          ownerSecret: created.ownerSecret,
+          expiresAt: created.session.expiresAt,
+        });
+        setLiveAnnouncement(`Ruang sementara ${created.session.code} siap digunakan.`);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Gagal membuat ruang sementara.');
+      } finally {
+        setVaultBusy(false);
+      }
+    },
+    [deviceName, detected.name],
+  );
 
   const handleOpenVault = useCallback(async (code: string) => {
     setErrorMessage(null);
@@ -533,9 +565,15 @@ export function App() {
       if (!vault) return;
       setErrorMessage(null);
 
+      setFull(false);
+      if (encrypt && !key) {
+        setErrorMessage('Buat dan simpan kunci enkripsi sebelum mengunggah.');
+        return;
+      }
       // Quick client-side precheck against remaining 500 MB quota (server still enforces authoritatively)
       const totalSelected = files.reduce((sum, f) => sum + f.size, 0);
       if (totalSelected > vault.remainingBytes) {
+        setFull(true);
         setErrorMessage(
           `Total file (${formatBytes(totalSelected)}) melebihi sisa kuota ruang (${formatBytes(
             vault.remainingBytes,
@@ -546,7 +584,9 @@ export function App() {
 
       const uploaderName = deviceName.trim() || detected.name;
 
-      for (const file of files) {
+      for (const raw of files) {
+        let file = raw;
+        if (activeVaultCodeRef.current !== vault.code) break;
         const localId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
         setVaultUploads((prev) => [
           {
@@ -565,6 +605,10 @@ export function App() {
         let reservedFileId: string | undefined;
         let multipartUploadId: string | undefined;
         try {
+          if (encrypt) {
+            file = await seal(raw, key);
+            if (activeVaultCodeRef.current !== vault.code) return;
+          }
           const useMultipart = file.size > MULTIPART_THRESHOLD_BYTES;
 
           if (useMultipart) {
@@ -670,9 +714,15 @@ export function App() {
           }
 
           setVaultUploads((prev) => prev.filter((item) => item.localId !== localId));
+          historyEvent(file.name, file.size, 'Diunggah ke R2');
           setLiveAnnouncement(`${file.name} berhasil disimpan sementara di Cloudflare R2.`);
         } catch (err) {
           uploadHandlesRef.current.delete(localId);
+          if (
+            err instanceof VaultApiError &&
+            ['GLOBAL_STORAGE_FULL', 'QUOTA_EXCEEDED'].includes(err.code)
+          )
+            setFull(true);
           const isAbort = err instanceof Error && err.message === 'ABORTED';
 
           if (reservedFileId) {
@@ -693,16 +743,14 @@ export function App() {
             const msg = err instanceof Error ? err.message : 'Gagal mengunggah file.';
             setVaultUploads((prev) =>
               prev.map((item) =>
-                item.localId === localId
-                  ? { ...item, status: 'error', errorMessage: msg }
-                  : item,
+                item.localId === localId ? { ...item, status: 'error', errorMessage: msg } : item,
               ),
             );
           }
         }
       }
     },
-    [vault, deviceName, detected.name],
+    [vault, deviceName, detected.name, encrypt, key],
   );
 
   const handleCancelVaultUpload = useCallback((localId: string) => {
@@ -831,8 +879,19 @@ export function App() {
     [vault],
   );
 
+  useAwake(
+    transfers.some((t) => t.status === 'transferring') ||
+      vaultUploads.some((t) => t.status !== 'error'),
+  );
+  useEffect(() => {
+    setKey('');
+    setEncrypt(false);
+    setFull(false);
+  }, [vault?.code]);
   const handleLeaveOrDeleteVault = useCallback(async () => {
     if (!vault) return;
+    if (vaultOwnerSecret && !confirm('Hapus ruang dan semua file R2 untuk seluruh penerima?'))
+      return;
     const vaultCode = vault.code;
     // Abort any running uploads first
     for (const handle of uploadHandlesRef.current.values()) {
@@ -851,7 +910,7 @@ export function App() {
         return;
       }
     } else {
-      setNoticeMessage('Anda keluar dari ruang sementara. File tetap tersimpan hingga 24 jam.');
+      setNoticeMessage('Anda keluar dari ruang sementara. File mengikuti masa simpan ruang.');
     }
 
     clearActiveVault();
@@ -888,8 +947,7 @@ export function App() {
           setShareMode('p2p');
         }}
       >
-        <ShieldCheckIcon size={14} />
-        P2P 4 Jalur
+        Local Share
       </button>
       <button
         type="button"
@@ -901,8 +959,19 @@ export function App() {
           setShareMode('vault');
         }}
       >
-        <CloudIcon size={14} />
-        Cloud 24 Jam
+        Cloud Vault
+      </button>
+      <button
+        type="button"
+        role="tab"
+        className="mode-switch-btn"
+        aria-selected={shareMode === 'personal'}
+        onClick={() => {
+          setErrorMessage(null);
+          setShareMode('personal');
+        }}
+      >
+        Personal
       </button>
     </div>
   );
@@ -1013,7 +1082,9 @@ export function App() {
           </div>
         )}
 
-        {shareMode === 'vault' ? (
+        {shareMode === 'personal' ? (
+          <Personal tabs={modeSwitch} />
+        ) : shareMode === 'vault' ? (
           <main className="split-deck">
             <div className="deck-left">
               <VaultLeftSheet
@@ -1027,6 +1098,82 @@ export function App() {
                 onOpenVault={handleOpenVault}
               />
 
+              {vault && (
+                <div className="ps-panel ps-stack">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={encrypt}
+                      onChange={(e) => setEncrypt(e.target.checked)}
+                    />{' '}
+                    Enkripsi unggahan berikutnya (.age)
+                  </label>
+                  {encrypt && <KeyControl value={key} update={setKey} />}
+                  {!!vault.deleteAfter && (
+                    <p className="quiet-copy">
+                      Setiap file terhapus setelah {vault.deleteAfter} konfirmasi browser atau saat
+                      kedaluwarsa.
+                    </p>
+                  )}
+                  {!!vault.deleteAfter &&
+                    vault.files
+                      .filter((f) => downloadedVaultIds.has(f.id))
+                      .map((f) => (
+                        <button
+                          className="btn btn-glass"
+                          key={f.id}
+                          onClick={async () => {
+                            if (
+                              !confirm(
+                                'Pastikan ' +
+                                  f.fileName +
+                                  ' sudah tersimpan dan bisa dibuka. Konfirmasi ini dapat menghapus salinan di R2 untuk semua orang.',
+                              )
+                            )
+                              return;
+                            try {
+                              const summary = await confirmSaved(vault.code, f.id);
+                              if (activeVaultCodeRef.current === vault.code) {
+                                setVault(summary);
+                                setNoticeMessage(
+                                  summary.files.some((x) => x.id === f.id)
+                                    ? 'Konfirmasi tersimpan. Menunggu penerima lain.'
+                                    : 'Target tercapai. File dihapus dari ruang.',
+                                );
+                              }
+                            } catch {
+                              setErrorMessage('Konfirmasi belum berhasil. Coba lagi.');
+                            }
+                          }}
+                        >
+                          Sudah tersimpan · {f.fileName}
+                        </button>
+                      ))}
+                  {(full || vault.remainingBytes === 0) && (
+                    <>
+                      <p>Ruang tidak cukup. Pilih jalur lain lalu pilih ulang file.</p>
+                      <div className="ps-actions">
+                        <button
+                          onClick={() => {
+                            setErrorMessage(null);
+                            setShareMode('p2p');
+                          }}
+                        >
+                          Local Share
+                        </button>
+                        <button
+                          onClick={() => {
+                            setErrorMessage(null);
+                            setShareMode('personal');
+                          }}
+                        >
+                          Personal Cloud
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
               <VaultDock
                 config={cloudVaultConfig}
                 vault={vault}
@@ -1054,7 +1201,7 @@ export function App() {
         ) : (
           <main className="split-deck">
             <div className="deck-left">
-              {phase === 'connected' ? (
+              {phase === 'connected' || receivers.length > 0 ? (
                 <div className="glass-card">
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
                     <div className="peer-summary-row">
@@ -1062,24 +1209,57 @@ export function App() {
                         <DeviceKindIcon kind={peer?.kind ?? 'phone'} size={22} />
                       </div>
                       <div style={{ minWidth: 0 }}>
-                        <h2 className="section-heading">{peer?.name ?? 'Perangkat Lawan'}</h2>
+                        <h2 className="section-heading">{peer?.name ?? 'Penerima tambahan'}</h2>
                         <p className="quiet-copy tabular">
                           {verificationCode
                             ? `Terverifikasi · ID ${verificationCode}`
-                            : 'Jalur P2P siap dipakai'}
+                            : phase === 'connected'
+                              ? 'Jalur P2P siap dipakai'
+                              : 'Sesi utama telah berakhir.'}
                         </p>
                       </div>
                     </div>
                   </div>
 
-                  <label className="toggle-pill">
-                    <span>Terima file otomatis</span>
-                    <input
-                      type="checkbox"
-                      checked={autoAccept}
-                      onChange={(e) => handleToggleAutoAccept(e.target.checked)}
+                  <p className="quiet-copy">
+                    {hasStorage()
+                      ? 'File yang kamu terima otomatis masuk ke Local Vault di browser ini.'
+                      : 'Unduh sebelum keluar. Browser ini tidak mendukung Local Vault.'}
+                  </p>
+                  {receivers.map(({ id, name }) => (
+                    <ExtraReceiver
+                      key={id}
+                      id={id}
+                      targets={targets.current}
+                      name={name}
+                      kind={detected.kind}
+                      remove={() => setReceivers((prev) => prev.filter((n) => n.id !== id))}
                     />
-                  </label>
+                  ))}
+                  {receivers.length < 3 && (
+                    <button
+                      className="btn btn-glass"
+                      onClick={() =>
+                        setReceivers((prev) => [...prev, { id: Date.now(), name: deviceName }])
+                      }
+                    >
+                      Tambah penerima
+                    </button>
+                  )}
+                  {phase !== 'connected' ? (
+                    <button className="btn btn-glass" onClick={() => setReceivers([])}>
+                      Akhiri semua sesi
+                    </button>
+                  ) : (
+                    <label className="toggle-pill">
+                      <span>Terima file otomatis</span>
+                      <input
+                        type="checkbox"
+                        checked={autoAccept}
+                        onChange={(e) => handleToggleAutoAccept(e.target.checked)}
+                      />
+                    </label>
+                  )}
                 </div>
               ) : (
                 <PairingLeftSheet
@@ -1107,7 +1287,7 @@ export function App() {
               />
             </div>
 
-            {phase === 'connected' ? (
+            {phase === 'connected' || receivers.length > 0 ? (
               <section
                 className="porcelain-slate"
                 data-mobile-first="true"
@@ -1131,7 +1311,11 @@ export function App() {
                   </div>
                 )}
 
+                {receivers.length > 0 && (
+                  <p>Kiriman baru dibagikan ke semua penerima yang sudah terhubung.</p>
+                )}
                 <FilePicker onFilesSelected={handleFilesSelected} />
+                <SendExtras send={handleFilesSelected} />
 
                 <TransferProgress
                   items={transfers}
@@ -1152,6 +1336,10 @@ export function App() {
             )}
           </main>
         )}
+        <Library
+          vault={vault}
+          send={phase === 'connected' && shareMode === 'p2p' ? handleFilesSelected : undefined}
+        />
       </div>
 
       <ReceiveModal
@@ -1177,9 +1365,7 @@ export function App() {
             ? transfers
                 .filter(
                   (t) =>
-                    t.direction === 'receive' &&
-                    t.status === 'completed' &&
-                    Boolean(t.downloadUrl),
+                    t.direction === 'receive' && t.status === 'completed' && Boolean(t.downloadUrl),
                 )
                 .map((t) => ({
                   name: t.name,

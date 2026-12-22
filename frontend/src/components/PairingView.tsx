@@ -1,10 +1,6 @@
 import { useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import QRCode from 'qrcode';
-import type {
-  DeviceInfo,
-  PendingPeerRequest,
-  SessionPhase,
-} from '../../../shared/types';
+import type { DeviceInfo, PendingPeerRequest, SessionPhase } from '../../../shared/types';
 import {
   ArrowRightIcon,
   CheckIcon,
@@ -148,7 +144,10 @@ export function usePairingState(params: {
 
   const handleJoinSubmit = (event: FormEvent) => {
     event.preventDefault();
-    const cleaned = codeInput.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    const cleaned = codeInput
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 6);
     if (cleaned.length < 6) return;
     const tokenToUse = cleaned === initialJoinCode ? initialJoinToken : undefined;
     onJoinSession(cleaned, tokenToUse);
@@ -213,7 +212,8 @@ export function PairingLeftSheet({
             <div>
               <h2 className="section-heading">{pendingRequest.device.name}</h2>
               <p className="quiet-copy">
-                {pendingRequest.usedQrToken ? 'Via tautan QR' : 'Via kode manual'} · cocokkan 4 digit
+                {pendingRequest.usedQrToken ? 'Via tautan QR' : 'Via kode manual'} · cocokkan 4
+                digit
               </p>
             </div>
           </div>
@@ -318,11 +318,7 @@ export function PairingLeftSheet({
           </div>
         </div>
 
-        <button
-          type="button"
-          className="btn btn-glass btn-full"
-          onClick={onCancelPending}
-        >
+        <button type="button" className="btn btn-glass btn-full" onClick={onCancelPending}>
           Batalkan
         </button>
       </div>
@@ -389,11 +385,14 @@ export function PairingLeftSheet({
             spellCheck={false}
             maxLength={7}
             className="join-pill-input"
-            placeholder="Gabung kode 6 karakter"
+            placeholder="Kode 6 karakter"
             value={pairing.codeInput}
             onChange={(e) =>
               pairing.setCodeInput(
-                e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6),
+                e.target.value
+                  .toUpperCase()
+                  .replace(/[^A-Z0-9]/g, '')
+                  .slice(0, 6),
               )
             }
           />
@@ -524,8 +523,8 @@ export function PairingRightSlate({
           <div className="idle-hero-copy">
             <h3 className="section-heading">Tanpa unggah ke server</h3>
             <p className="quiet-copy">
-              File dikirim langsung antar browser melalui 4 jalur paralel dan otomatis bersih saat
-              sesi ditutup.
+              Kirim langsung tanpa akun. File yang diterima tersimpan di browser jika penyimpanan
+              lokal tersedia.
             </p>
           </div>
         </div>

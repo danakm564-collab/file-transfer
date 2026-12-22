@@ -61,7 +61,7 @@ interface LaneConnection {
 
 export function detectLocalDevice(): { name: string; kind: DeviceKind } {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  const platform = typeof navigator !== 'undefined' ? navigator.platform ?? '' : '';
+  const platform = typeof navigator !== 'undefined' ? (navigator.platform ?? '') : '';
 
   if (/iPhone/i.test(ua)) return { name: 'iPhone', kind: 'phone' };
   if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && 'ontouchend' in document)) {
@@ -110,9 +110,7 @@ export async function fetchAppConfig(): Promise<AppConfigResponse> {
     // Fallback to default public STUN below
   }
   return {
-    iceServers: [
-      { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
-    ],
+    iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }],
     sessionTtlMs: 15 * 60 * 1000,
     maxCodeLength: 6,
     cloudVault: {
@@ -312,7 +310,9 @@ export class PeerConnectionService {
             'Koneksi ke server koordinasi terputus. Silakan mulai ulang sesi setelah tersambung kembali.',
           );
         } else if (this.phase !== 'connected' && this.phase !== 'idle') {
-          this.callbacks.onNotice('Koneksi ke server koordinasi terputus. Mencoba menyambungkan ulang…');
+          this.callbacks.onNotice(
+            'Koneksi ke server koordinasi terputus. Mencoba menyambungkan ulang…',
+          );
         }
         this.scheduleReconnect();
       };
@@ -350,7 +350,9 @@ export class PeerConnectionService {
 
   private sendSignal(msg: ClientSignalMessage): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      this.callbacks.onError('Server koordinasi belum tersambung. Muat ulang halaman lalu coba lagi.');
+      this.callbacks.onError(
+        'Server koordinasi belum tersambung. Muat ulang halaman lalu coba lagi.',
+      );
       return;
     }
     this.ws.send(JSON.stringify(msg));
@@ -418,6 +420,12 @@ export class PeerConnectionService {
         return;
 
       case 'peer-disconnected':
+        if (this.primaryConnected && this.lanes.get(0)?.controlChannel?.readyState === 'open') {
+          this.callbacks.onNotice(
+            'Sinyal koordinasi terputus. Transfer langsung tetap berjalan selama koneksi aktif.',
+          );
+          return;
+        }
         if (this.phase === 'waiting-peer') {
           this.callbacks.onPeerJoinRequest(null);
           this.callbacks.onNotice(msg.reason);
@@ -487,6 +495,30 @@ export class PeerConnectionService {
       }
     };
 
+    let restarting = false;
+    const recover = async () => {
+      if (
+        this.lanes.get(laneId) !== lane ||
+        !isInitiator ||
+        restarting ||
+        !this.primaryConnected ||
+        pc.signalingState !== 'stable' ||
+        !['disconnected', 'failed'].includes(pc.connectionState) ||
+        this.ws?.readyState !== WebSocket.OPEN
+      )
+        return;
+      restarting = true;
+      try {
+        const offer = await pc.createOffer({ iceRestart: true });
+        await pc.setLocalDescription(offer);
+        if (this.lanes.get(laneId) === lane)
+          this.sendSignal({ type: 'webrtc-offer', laneId, sdp: { type: 'offer', sdp: offer.sdp } });
+      } catch {
+        this.callbacks.onNotice('Pemulihan jaringan tertunda.');
+      } finally {
+        restarting = false;
+      }
+    };
     pc.onconnectionstatechange = () => {
       const current = this.lanes.get(laneId);
       if (!current || current.pc !== pc) return;
@@ -512,6 +544,7 @@ export class PeerConnectionService {
           }
           break;
         case 'disconnected':
+          window.setTimeout(() => void recover(), 1200);
           if (laneId === 0) {
             this.callbacks.onNotice('Koneksi P2P sempat terganggu, mencoba memulihkan…');
           }
