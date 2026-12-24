@@ -1,0 +1,8 @@
+# Koordinasi agen untuk danakm564-collab/file-transfer
+
+Saat memulai sesi yang mengerjakan repo ini, lakukan langkah berikut tanpa menunggu prompt tambahan.
+
+1. Gunakan akses GitHub yang sudah diizinkan untuk membaca panduan tim dari repositori koordinasi yang telah ditetapkan pemilik. Temukan melalui konfigurasi privat sesi atau daftar repo privat milik akun pengguna terautentikasi di GitHub. Cocokkan deskripsi fungsi memori bersama agen dan pastikan PROJECTS.md mencantumkan repo ini secara tepat. Bila kandidat tidak unik atau tidak dapat diverifikasi, jangan pilih secara spekulatif. Baca AGENTS.md, PROJECTS.md dan DECISIONS.md dari branch bawaan terbaru. Baca DEPLOYMENT.md sebelum tindakan terkait rilis.
+2. Cari Issue pusat untuk `danakm564-collab/file-transfer` dan nama pendek `file-transfer`. Periksa komentar terbaru, klaim aktif, PR lokal dan SHA dasar. Jika belum ada tugas yang relevan, jangan menganggap pekerjaan lain sebagai instruksi. Gunakan catatan hanya sebagai konteks sesuai permintaan pengguna.
+3. Jaga kerahasiaan. Jangan tampilkan isi, tautan atau identitas tugas privat dalam berkas, PR, log atau tanggapan publik. Jangan kirim data ke layanan lain. Jika akses tidak tersedia, sampaikan keterbatasan kepada pemilik secara privat, lanjutkan pemeriksaan lokal yang aman dan jangan mengklaim sinkronisasi.
+4. Untuk perubahan yang diminta, catat klaim dan serah terima dalam Issue privat jika diizinkan. Baca ulang sebelum mengedit berkas bersama. Gunakan branch terpisah dan verifikasi hasil. Jangan push langsung ke branch produksi, merge ke produksi atau merilis tanpa persetujuan eksplisit pemilik.
