@@ -165,3 +165,40 @@ Atau override penuh lewat `ICE_SERVERS_JSON`.
 npm run typecheck
 npm test
 ```
+
+### Diagnosis rilis produksi
+
+Workflow GitHub Actions menjalankan tes probe sintetis pada PR, tanpa memanggil
+endpoint produksi. Hanya event non-PR di branch `main` yang menjalankan matriks
+read-only: halaman utama, callback OAuth, health API, config API, dan metadata
+versi frontend/backend. `fail-fast: false` memastikan kegagalan satu endpoint
+tidak membatalkan diagnosis endpoint lain. Setiap job mencatat kode HTTP/curl,
+waktu DNS, koneksi, TLS, TTFB dan total, tanpa mencetak body atau header mentah.
+
+Setiap endpoint memiliki maksimal lima percobaan, backoff eksponensial dengan
+jitter, menghormati `Retry-After`, dan anggaran waktu sembilan menit.
+Permintaan frontend dibatasi 30 detik, backend 90 detik untuk mengakomodasi
+startup; job tetap dibatasi 12 menit. Respons 200 masih harus lulus kontrak
+HTML/JSON. Indikator Vault aktif bukan bukti bahwa operasi Neon/R2 berhasil.
+
+SHA versi berasal dari variabel bawaan hosting: Vercel membangun
+`/release.json` dari `VERCEL_GIT_COMMIT_SHA`, Render menyediakan
+`/api/version` dari `RENDER_GIT_COMMIT`. Metadata berisi hanya `releaseSha`
+(SHA 40 karakter atau `null` jika tidak tersedia). Pemeriksaan membandingkannya
+dengan `GITHUB_SHA`; query cache-buster bukan bukti identitas deployment.
+Jika metadata tidak tersedia atau belum cocok, pemeriksaan versi gagal secara
+eksplisit; jangan mengabaikan kegagalan, mengubah secret atau redeploy otomatis.
+Periksa log hosting dan SHA deployment terlebih dahulu.
+
+Regresi lokal (Node 24, curl, fixture sintetis/loopback saja):
+
+```bash
+node --test scripts/production-checks.test.mjs
+npm run typecheck
+npm test
+npm run build
+```
+
+Tidak ada perubahan yang diperlukan pada variabel hosting jika metadata
+bawaan platform tersedia. Preview dan produksi tetap memerlukan otorisasi
+sesuai kebijakan tim.

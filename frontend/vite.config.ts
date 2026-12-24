@@ -1,8 +1,22 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { releaseInfo } from '../shared/releaseInfo.mjs';
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: 'private-share-release-info',
+      apply: 'build',
+      generateBundle() {
+        this.emitFile({
+          type: 'asset',
+          fileName: 'release.json',
+          source: JSON.stringify(releaseInfo(process.env.VERCEL_GIT_COMMIT_SHA)) + '\n',
+        });
+      },
+    },
+  ],
   server: {
     host: true,
     port: 5173,

@@ -11,6 +11,7 @@ import type {
   IceServerConfig,
   NetworkInfoResponse,
 } from '../../shared/types.js';
+import { releaseInfo } from '../../shared/releaseInfo.mjs';
 import { ConnectionCoordinator } from './connectionCoordinator.js';
 import { runSchemaMigration } from './db/migrate.js';
 import { PostgresVaultRepository } from './db/postgresVaultRepo.js';
@@ -23,6 +24,8 @@ import {
   DEFAULT_VAULT_RETENTION_HOURS,
   VaultService,
 } from './vaultService.js';
+
+const RELEASE_INFO = releaseInfo(process.env.RENDER_GIT_COMMIT);
 
 const PORT = Number(process.env.PORT ?? 3001);
 const FRONTEND_PORT = Number(process.env.FRONTEND_PORT ?? 5173);
@@ -187,6 +190,12 @@ app.use(
   '/api/vault',
   createVaultRouter(() => vaultService),
 );
+
+// An additive, non-secret endpoint: the SHA comes from Render, not the request.
+// The release check deliberately fails if the platform did not supply it.
+app.get('/api/version', (_req, res) => {
+  res.set('Cache-Control', 'no-store').json(RELEASE_INFO);
+});
 
 app.get('/api/health', async (_req, res) => {
   const stats = sessionManager.getStats();

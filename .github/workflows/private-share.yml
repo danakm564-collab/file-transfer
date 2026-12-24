@@ -28,6 +28,7 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci --include=dev --no-audit --no-fund
+      - run: node --test scripts/production-checks.test.mjs
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
@@ -35,32 +36,48 @@ jobs:
         run: |
           test -s frontend/dist/index.html
           test -s frontend/dist/oauth.html
+          test -s frontend/dist/release.json
           test -s backend/dist/backend/src/server.js
 
   production:
-    name: Check production on Vercel and Render
+    name: Production check / ${{ matrix.endpoint }}
     needs: validate
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        endpoint:
+          - frontend-home
+          - backend-health
+          - frontend-oauth
+          - backend-config
+          - frontend-version
+          - backend-version
     steps:
-      - name: Wait for the Git deployments and check the public endpoints
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Diagnose endpoint (read-only)
+        run: node scripts/production-checks.mjs ${{ matrix.endpoint }}
+
+  production-summary:
+    # Preserve the original check name for dashboards and integrations.
+    name: Check production on Vercel and Render
+    needs: [validate, production]
+    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Require all production checks to pass
+        env:
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          PRODUCTION_RESULT: ${{ needs.production.result }}
         run: |
-          set -euo pipefail
-          site=https://private-share.cure.my.id
-          api=https://file-transfer-74zw.onrender.com
-          get() { curl -fsSL --connect-timeout 8 --max-time 20 "$1"; }
-          for attempt in {1..22}; do
-            if get "$site/?release=$GITHUB_SHA" | grep 'Private Share' >/dev/null &&
-               get "$site/oauth.html?release=$GITHUB_SHA" | grep 'ps-login' >/dev/null &&
-               get "$api/api/health" | jq -e '.status == "ok" and .cloudVaultEnabled == true' >/dev/null &&
-               get "$api/api/config" | jq -e '.cloudVault.supportsRetention == true' >/dev/null; then
-              echo "Private Share, Local Share signaling and Cloud Vault are ready."
-              exit 0
-            fi
-            echo "Waiting for production services (attempt $attempt)."
-            sleep 15
-          done
-          echo "::error::Production did not pass the release checks. Check Vercel and Render."
-          exit 1
+          printf 'Validation: %s\nEndpoint matrix: %s\n' "$VALIDATE_RESULT" "$PRODUCTION_RESULT"
+          test "$VALIDATE_RESULT" = success && test "$PRODUCTION_RESULT" = success
