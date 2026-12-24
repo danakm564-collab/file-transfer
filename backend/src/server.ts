@@ -11,18 +11,22 @@ import type {
   IceServerConfig,
   NetworkInfoResponse,
 } from '../../shared/types.js';
+import { releaseInfo } from '../../shared/releaseInfo.mjs';
 import { ConnectionCoordinator } from './connectionCoordinator.js';
 import { runSchemaMigration } from './db/migrate.js';
 import { PostgresVaultRepository } from './db/postgresVaultRepo.js';
 import { CloudflareR2Storage, readR2ConfigFromEnv } from './r2Storage.js';
 import { SessionManager } from './sessionManager.js';
 import { createVaultRouter } from './vaultRoutes.js';
+import { createVaultReadiness } from './vaultReadiness.js';
 import {
   DEFAULT_VAULT_GLOBAL_MAX_BYTES,
   DEFAULT_VAULT_QUOTA_BYTES,
   DEFAULT_VAULT_RETENTION_HOURS,
   VaultService,
 } from './vaultService.js';
+
+const RELEASE_INFO = releaseInfo(process.env.RENDER_GIT_COMMIT);
 
 const PORT = Number(process.env.PORT ?? 3001);
 const FRONTEND_PORT = Number(process.env.FRONTEND_PORT ?? 5173);
@@ -129,6 +133,7 @@ const VAULT_RETENTION_HOURS =
     : DEFAULT_VAULT_RETENTION_HOURS;
 
 let vaultRepo: PostgresVaultRepository | null = null;
+let vaultStorage: CloudflareR2Storage | null = null;
 let vaultService: VaultService | null = null;
 let vaultCleanupTimer: NodeJS.Timeout | null = null;
 
@@ -149,8 +154,8 @@ async function initCloudVault(): Promise<void> {
     await runSchemaMigration(migrationUrl);
 
     vaultRepo = new PostgresVaultRepository(databaseUrl);
-    const storage = new CloudflareR2Storage(r2Config);
-    vaultService = new VaultService(vaultRepo, storage, {
+    vaultStorage = new CloudflareR2Storage(r2Config);
+    vaultService = new VaultService(vaultRepo, vaultStorage, {
       quotaBytes: VAULT_QUOTA_BYTES,
       globalMaxBytes: VAULT_GLOBAL_MAX_BYTES,
       retentionHours: VAULT_RETENTION_HOURS,
@@ -183,10 +188,42 @@ async function initCloudVault(): Promise<void> {
   }
 }
 
+const getVaultReadiness = createVaultReadiness(() => {
+  if (!vaultService || !vaultRepo || !vaultStorage) return null;
+  const database = vaultRepo;
+  const storage = vaultStorage;
+  return {
+    database: () => database.checkReadiness(),
+    objectStorage: () => storage.checkReadiness(),
+  };
+});
+
+// Bind the served response to the deployment's immutable SHA. Do not derive
+// it from URL parameters or expose configuration/credentials. Cache-Control
+// prevents stale API results from being reused across a rollout.
+app.use(['/api/health', '/api/config', '/api/version', '/api/ready'], (_req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  if (RELEASE_INFO.releaseSha) res.set('X-Private-Share-Release', RELEASE_INFO.releaseSha);
+  next();
+});
+
 app.use(
   '/api/vault',
   createVaultRouter(() => vaultService),
 );
+
+// An additive, non-secret endpoint: the SHA comes from Render, not the request.
+// The release check deliberately fails if the platform did not supply it.
+app.get('/api/version', (_req, res) => {
+  res.json(RELEASE_INFO);
+});
+
+// Separate readiness from the existing Render health check: read-only,
+// bounded, coalesced dependency checks; no uploads, deletes or migrations.
+app.get('/api/ready', async (_req, res) => {
+  const readiness = await getVaultReadiness();
+  res.status(readiness.status === 'ready' ? 200 : 503).json(readiness);
+});
 
 app.get('/api/health', async (_req, res) => {
   const stats = sessionManager.getStats();

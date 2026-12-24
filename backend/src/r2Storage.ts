@@ -4,6 +4,7 @@ import {
   CreateMultipartUploadCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
+  HeadBucketCommand,
   HeadObjectCommand,
   PutObjectCommand,
   S3Client,
@@ -107,6 +108,14 @@ export class CloudflareR2Storage implements ObjectStorageClient {
       requestChecksumCalculation: 'WHEN_REQUIRED',
       responseChecksumValidation: 'WHEN_REQUIRED',
     });
+  }
+
+  // Read-only access check; never list or read any stored user object.
+  public async checkReadiness(): Promise<void> {
+    await this.client.send(
+      new HeadBucketCommand({ Bucket: this.bucket }),
+      { abortSignal: AbortSignal.timeout(8_000) },
+    );
   }
 
   public async createPresignedUploadUrl(params: {

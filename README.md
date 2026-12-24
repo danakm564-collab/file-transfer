@@ -165,3 +165,55 @@ Atau override penuh lewat `ICE_SERVERS_JSON`.
 npm run typecheck
 npm test
 ```
+
+### Diagnosis rilis produksi
+
+Workflow GitHub Actions menjalankan tes probe dan build sintetis pada PR,
+tanpa memanggil produksi. Hanya event non-PR di branch `main` yang menjalankan
+tujuh pemeriksaan read-only (halaman utama, OAuth callback, health, config,
+readiness, serta metadata versi frontend/backend). Setiap hasil independen
+(`fail-fast: false`), lalu dua metadata versi diperiksa kembali setelah
+semua endpoint lulus. Log hanya berisi kode HTTP/curl, waktu DNS/koneksi/TLS/
+TTFB/total dan klasifikasi kegagalan, bukan body atau header mentah.
+
+Retry menunggu hingga anggaran waktu sembilan menit per endpoint (batas
+keselamatan 60 percobaan, backoff 10/20/30 detik dengan jitter dan penghormatan
+`Retry-After`). Permintaan frontend dibatasi 30 detik dan backend 90 detik;
+job matriks dibatasi 12 menit. Snapshot SHA akhir tidak menunggu versi lama
+muncul kembali. Respons 200 masih harus memenuhi kontrak HTML/JSON/CORS.
+
+Vercel menyematkan SHA dari `VERCEL_GIT_COMMIT_SHA` pada hasil build
+`index.html`, `oauth.html` dan `release.json`. Render mengirim
+`X-Private-Share-Release` pada setiap respons API yang diperiksa dan
+`releaseSha` pada `/api/version`, berdasarkan `RENDER_GIT_COMMIT`.
+SHA 40 karakter harus cocok dengan `GITHUB_SHA` pada respons yang sama;
+query cache-buster tidak membuktikan identitas deployment. Jika metadata
+hilang, salah, atau ada dua marker HTML, pemeriksaan gagal (tidak fallback
+ke SHA target). Backend API mengirim `Cache-Control: no-store`.
+
+Probe API mengirim origin frontend produksi dan memvalidasi CORS tanpa
+mengubah kebijakan hosting. Kontrak config memeriksa struktur ICE/STUN/TURN,
+TTL sesi, panjang kode, status Vault, kuota dan retensi. `/api/health`
+tetap kompatibel dengan Render health check; `/api/ready` adalah pemeriksaan
+read-only terpisah: akses skema PostgreSQL tanpa membaca baris pengguna,
+dan HEAD bucket R2 tanpa membaca, mengunggah, atau menghapus objek.
+Respons readiness hanya berisi status dependensi; satu pasangan pemeriksaan
+per proses per 60 detik (cache internal juga untuk kegagalan, single-flight).
+Readiness tidak membuktikan kemampuan upload/delete atau akses OAuth/TURN
+secara end-to-end. Jika HEAD bucket ditolak, jangan mengubah izin otomatis.
+
+Regresi lokal (Node 24, curl, fixture sintetis/loopback saja):
+
+```bash
+node --test scripts/production-checks.test.mjs
+npm run typecheck
+npm test
+# SHA contoh untuk build/tes lokal, bukan deployment.
+export GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+VERCEL_GIT_COMMIT_SHA="$GITHUB_SHA" npm run build
+node --test scripts/release-build.test.mjs
+```
+
+Tidak ada perubahan pada variabel atau konfigurasi hosting jika metadata
+bawaan tersedia. Preview dan produksi tetap memerlukan otorisasi sesuai
+kebijakan tim.
