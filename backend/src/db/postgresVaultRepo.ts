@@ -75,6 +75,16 @@ export class PostgresVaultRepository implements VaultRepository {
     });
   }
 
+  // Check connectivity/schema access without reading any user rows or writing.
+  public async checkReadiness(): Promise<void> {
+    // node-postgres supports a per-query timeout in its runtime query config.
+    const query = {
+      text: 'SELECT 1 FROM vault_sessions, vault_files, vault_receipts LIMIT 0',
+      query_timeout: 5_000,
+    };
+    await this.pool.query(query);
+  }
+
   public async close(): Promise<void> {
     await this.pool.end();
   }

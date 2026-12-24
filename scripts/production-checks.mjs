@@ -11,21 +11,53 @@ const SITE = 'https://private-share.cure.my.id';
 const API = 'https://file-transfer-74zw.onrender.com';
 const MAX_BODY = 1024 * 1024;
 const SHA = /^[0-9a-f]{40}$/i;
+const RELEASE_HEADER = 'x-private-share-release';
 
 // All endpoints are checked by separate Actions matrix jobs. No check depends
 // on a successful response from another service.
 export const endpoints = Object.freeze({
   'frontend-home': { url: SITE + '/', kind: 'home', timeoutMs: 30_000 },
-  'backend-health': { url: API + '/api/health', kind: 'health', timeoutMs: 90_000 },
+  'backend-health': { url: API + '/api/health', kind: 'health', origin: SITE, timeoutMs: 90_000 },
   'frontend-oauth': { url: SITE + '/oauth.html', kind: 'oauth', timeoutMs: 30_000 },
-  'backend-config': { url: API + '/api/config', kind: 'config', timeoutMs: 90_000 },
+  'backend-config': { url: API + '/api/config', kind: 'config', origin: SITE, timeoutMs: 90_000 },
   'frontend-version': { url: SITE + '/release.json', kind: 'version', timeoutMs: 30_000 },
-  'backend-version': { url: API + '/api/version', kind: 'version', timeoutMs: 90_000 },
+  'backend-version': { url: API + '/api/version', kind: 'version', origin: SITE, timeoutMs: 90_000 },
+  'backend-readiness': { url: API + '/api/ready', kind: 'readiness', origin: SITE, timeoutMs: 90_000 },
 });
 
 const safeNonnegative = (value) => Number.isFinite(value) && value >= 0 ? value : null;
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const positiveNumber = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
+const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
+const nonemptyString = (value) => typeof value === 'string' && value.trim().length > 0;
+
+function validIceServer(value) {
+  if (!isObject(value)) return false;
+  const urls = typeof value.urls === 'string' ? [value.urls] : value.urls;
+  if (!Array.isArray(urls) || urls.length === 0) return false;
+  const validUrl = (url) => {
+    if (typeof url !== 'string') return false;
+    // STUN/TURN URIs: host (including bracketed IPv6), optional port and transport.
+    const match = /^(stuns?|turns?):(?:\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?(?:\?transport=(?:udp|tcp))?$/i.exec(url);
+    return !!match && (!match[2] || (Number(match[2]) >= 1 && Number(match[2]) <= 65535));
+  };
+  if (!urls.every(validUrl)) return false;
+  if (value.username !== undefined && typeof value.username !== 'string') return false;
+  if (value.credential !== undefined && typeof value.credential !== 'string') return false;
+  return !urls.some(url => /^turns?:/i.test(url)) ||
+    (nonemptyString(value.username) && nonemptyString(value.credential));
+}
+
+function htmlSha(body) {
+  const matches = [...body.matchAll(/<meta\s+name="private-share-release"\s+content="([^"]*)"\s*\/?>/gi)];
+  return matches.length === 1 ? matches[0][1] : null;
+}
+
+function releaseMismatch(value, expectedSha) {
+  if (typeof value !== 'string' || !SHA.test(value)) return 'sha-unavailable';
+  return value.toLowerCase() === expectedSha.toLowerCase() ? null : 'sha-mismatch';
+}
+
 
 export function retryAfterMs(header, now = Date.now()) {
   if (typeof header !== 'string') return 0;
@@ -46,11 +78,12 @@ function headerValue(headers, name) {
   const blocks = headers.trim().split(/\r?\n\r?\n/);
   const block = blocks.at(-1) ?? '';
   const prefix = name.toLowerCase() + ':';
-  return block.split(/\r?\n/).find((line) => line.toLowerCase().startsWith(prefix))
-    ?.slice(prefix.length).trim() ?? '';
+  const matches = block.split(/\r?\n/).filter((line) => line.toLowerCase().startsWith(prefix));
+  // Duplicate headers are ambiguous (particularly ACAO) and must not pass.
+  return matches.length === 1 ? matches[0].slice(prefix.length).trim() : '';
 }
 
-export async function request(url, timeoutMs, { allowLocalHttp = false } = {}) {
+export async function request(url, timeoutMs, { allowLocalHttp = false, origin } = {}) {
   const parsed = new URL(url);
   // The HTTP exception exists solely for loopback regression tests.
   const local = allowLocalHttp && parsed.protocol === 'http:' &&
@@ -71,6 +104,7 @@ export async function request(url, timeoutMs, { allowLocalHttp = false } = {}) {
         '--max-time', String(timeoutMs / 1000),
         '--max-filesize', String(MAX_BODY),
         '--header', 'Cache-Control: no-cache',
+        ...(origin ? ['--header', 'Origin: ' + origin] : []),
         '--output', bodyPath, '--dump-header', headersPath,
         '--write-out', '%{http_code}|%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}',
         parsed.href,
@@ -89,6 +123,8 @@ export async function request(url, timeoutMs, { allowLocalHttp = false } = {}) {
       curlExit, status: safeNonnegative(status) ?? 0,
       contentType: headerValue(headers, 'content-type'),
       retryAfter: headerValue(headers, 'retry-after'),
+      releaseSha: headerValue(headers, RELEASE_HEADER),
+      allowOrigin: headerValue(headers, 'access-control-allow-origin'),
       body: body.length <= MAX_BODY ? body : '',
       timing: { dns, connect, tls, ttfb, total },
     };
@@ -110,6 +146,24 @@ export function classify(spec, result, expectedSha) {
     return fail('transport');
   }
   if (status === 429) return fail('rate-limit');
+  // A 503 explicitly emitted by the target readiness endpoint carries an
+  // origin response release header and a small, non-secret diagnostic.
+  // Other 503 responses remain ordinary gateway failures.
+  if (spec.kind === 'readiness' && status === 503 &&
+      !releaseMismatch(result.releaseSha, expectedSha) &&
+      [spec.origin, '*'].includes(result.allowOrigin) &&
+      /^application\/json(?:\s*;|$)/i.test(contentType)) {
+    try {
+      const value = JSON.parse(body);
+      if (value.status === 'not-ready') {
+        const database = value.database === 'unavailable';
+        const storage = value.objectStorage === 'unavailable';
+        if (database && storage) return fail('readiness-database-and-storage');
+        if (database && value.objectStorage === 'ok') return fail('readiness-database');
+        if (storage && value.database === 'ok') return fail('readiness-storage');
+      }
+    } catch { /* no raw response or exception in logs */ }
+  }
   if (status === 502 || status === 503 || status === 504) return fail('gateway-unavailable');
   if (status >= 500) return fail('http-server-error');
   if (status >= 300 && status < 400) return fail('unexpected-redirect', false);
@@ -117,28 +171,42 @@ export function classify(spec, result, expectedSha) {
   if (status !== 200) return fail('unexpected-http-status', [404, 408, 425].includes(status));
   if (spec.kind === 'home' || spec.kind === 'oauth') {
     const marker = spec.kind === 'home' ? 'Private Share' : 'ps-login';
-    return body.includes(marker) && /^text\/html(?:\s*;|$)/i.test(contentType)
-      ? { ok: true, reason: 'ok' } : fail('html-contract');
+    if (!body.includes(marker) || !/^text\/html(?:\s*;|$)/i.test(contentType)) return fail('html-contract');
+    const mismatch = releaseMismatch(htmlSha(body), expectedSha);
+    return mismatch ? fail(mismatch) : { ok: true, reason: 'ok' };
+  }
+  // API endpoint metadata belongs to the response itself, not to an
+  // independently sampled version endpoint. Require CORS for the actual
+  // browser origin (wildcard is valid for this non-credentialed fetch).
+  if (spec.origin) {
+    const mismatch = releaseMismatch(result.releaseSha, expectedSha);
+    if (mismatch) return fail(mismatch);
+    if (![spec.origin, '*'].includes(result.allowOrigin)) return fail('cors-contract');
   }
   if (!/^application\/json(?:\s*;|$)/i.test(contentType)) return fail('json-content-type');
   let value;
   try { value = JSON.parse(body); } catch { return fail('invalid-json'); }
   if (!isObject(value)) return fail('json-contract');
   if (spec.kind === 'health') {
-    return value.status === 'ok' && value.cloudVaultEnabled === true
+    return value.status === 'ok' && value.cloudVaultEnabled === true &&
+      value.p2pSignaling === 'ephemeral-memory-only'
       ? { ok: true, reason: 'ok' } : fail('health-contract');
   }
   if (spec.kind === 'config') {
     const vault = value.cloudVault;
     return isObject(vault) && vault.enabled === true && vault.supportsRetention === true &&
-      positiveNumber(vault.retentionHours) && positiveNumber(vault.quotaBytes) &&
-      Array.isArray(value.iceServers) && value.iceServers.length > 0
+      positiveNumber(vault.retentionHours) && positiveInteger(vault.quotaBytes) &&
+      positiveInteger(value.sessionTtlMs) && value.maxCodeLength === 6 &&
+      Array.isArray(value.iceServers) && value.iceServers.length > 0 && value.iceServers.every(validIceServer)
       ? { ok: true, reason: 'ok' } : fail('config-contract');
   }
+  if (spec.kind === 'readiness') {
+    return value.status === 'ready' && value.database === 'ok' && value.objectStorage === 'ok'
+      ? { ok: true, reason: 'ok' } : fail('readiness-contract');
+  }
   if (spec.kind === 'version') {
-    if (typeof value.releaseSha !== 'string' || !SHA.test(value.releaseSha)) return fail('sha-unavailable');
-    return value.releaseSha.toLowerCase() === expectedSha.toLowerCase()
-      ? { ok: true, reason: 'ok' } : fail('sha-mismatch');
+    const mismatch = releaseMismatch(value.releaseSha, expectedSha);
+    return mismatch ? fail(mismatch) : { ok: true, reason: 'ok' };
   }
   return fail('unknown-check', false);
 }
@@ -156,8 +224,8 @@ export function timeoutPhase(timing = {}) {
 export async function runCheck(spec, expectedSha, options = {}) {
   if (typeof expectedSha !== 'string' || !SHA.test(expectedSha)) throw new Error('Expected a full Git SHA');
   const {
-    probe = request, wait = sleep, now = Date.now, random = Math.random,
-    report = () => {}, maxAttempts = 5, budgetMs = 540_000,
+    probe = request, wait = sleep, now = () => performance.now(), wallNow = Date.now, random = Math.random,
+    report = () => {}, maxAttempts = 60, budgetMs = 540_000,
   } = options;
   const start = now();
   const deadline = start + budgetMs;
@@ -173,8 +241,10 @@ export async function runCheck(spec, expectedSha, options = {}) {
     let result;
     let verdict;
     try {
-      result = await probe(url.href, timeout);
-      verdict = classify(spec, result, expectedSha);
+      result = await probe(url.href, timeout, { origin: spec.origin });
+      verdict = now() > deadline
+        ? { ok: false, reason: 'deadline-exceeded', retryable: false }
+        : classify(spec, result, expectedSha);
     } catch {
       result = { status: 0, curlExit: -1 };
       verdict = { ok: false, reason: 'probe-internal', retryable: false };
@@ -187,8 +257,10 @@ export async function runCheck(spec, expectedSha, options = {}) {
     const phase = verdict.reason === 'timeout' ? timeoutPhase(timing) : null;
     last = { ...verdict, status: result.status, curlExit: result.curlExit, timing, phase };
     const canRetry = !verdict.ok && verdict.retryable && attempt < maxAttempts;
-    const backoff = Math.min(30_000, 2000 * 2 ** (attempt - 1)) + Math.floor(random() * 1000);
-    const delay = canRetry ? Math.max(backoff, retryAfterMs(result.retryAfter, now())) : 0;
+    // A small paced lower bound prevents rapid 404/429/old-SHA results
+    // exhausting the attempt safety cap before the deployment deadline.
+    const backoff = Math.min(30_000, 10_000 * 2 ** (attempt - 1)) + Math.floor(random() * 1000);
+    const delay = canRetry ? Math.max(backoff, retryAfterMs(result.retryAfter, wallNow())) : 0;
     // Never retry earlier than Retry-After; if it exceeds the budget, fail now.
     const willRetry = canRetry && delay < deadline - now();
     const stopReason = verdict.ok ? 'pass' : !verdict.retryable ? 'terminal' :
@@ -210,12 +282,17 @@ function formatTiming(value) {
 async function main() {
   const name = process.argv[2];
   const expectedSha = process.env.GITHUB_SHA;
-  if (!Object.hasOwn(endpoints, name) || !expectedSha || !SHA.test(expectedSha)) {
+  const finalSnapshot = process.argv[3] === '--final-version';
+  if (!Object.hasOwn(endpoints, name) || !expectedSha || !SHA.test(expectedSha) ||
+      (process.argv[3] && (!finalSnapshot || endpoints[name].kind !== 'version'))) {
     console.error('Pass a known endpoint name and a full GITHUB_SHA.');
     process.exitCode = 2;
     return;
   }
   const result = await runCheck(endpoints[name], expectedSha, {
+    // One final snapshot after successful endpoint checks; no waiting for
+    // an obsolete release to reappear if the alias changed during the run.
+    ...(finalSnapshot ? { maxAttempts: 1, budgetMs: 100_000 } : {}),
     report: (row) => console.log(
       name + ' attempt=' + row.attempt + '/' + row.maxAttempts +
       ' result=' + row.reason + ' http=' + row.status + ' curl=' + row.curlExit +
